@@ -1632,13 +1632,27 @@ fn raster_element(
         return raster_element_unrotated(canvas, center, radius, element, design, decoded_assets);
     }
 
-    let mut layer = RgbaImage::from_pixel(canvas.width(), canvas.height(), Rgba([0, 0, 0, 0]));
     let mut local_element = element.clone();
     local_element.position = [0.0, 0.0];
     local_element.rotation = 0.0;
+    // Size the layer to hold the whole element, or as much as can reach the artwork from its
+    // position. A canvas-sized layer would clip oversized elements placed away from the center.
+    let [x, y] = element.position;
+    let reach = radius * (1.0 + x.hypot(y));
+    let bounds = unrotated_element_bounds(Pos2::ZERO, radius, &local_element);
+    let extent = bounds
+        .min
+        .to_vec2()
+        .abs()
+        .max(bounds.max.to_vec2().abs())
+        .length()
+        + element.appearance.outline_width * radius * 2.0;
+    let layer_center = extent.min(reach).ceil() + 2.0;
+    let layer_size = layer_center as u32 * 2;
+    let mut layer = RgbaImage::new(layer_size, layer_size);
     raster_element_unrotated(
         &mut layer,
-        center,
+        layer_center,
         radius,
         &local_element,
         design,
@@ -2201,6 +2215,29 @@ fn confetti_color(index: usize) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotating_an_off_center_oversized_layer_does_not_clip_it() {
+        let mut design = Design::default();
+        design.elements.clear();
+        design.background_style = BackgroundStyle::None;
+        let id = design.add_shape(ShapeKind::Rectangle);
+        let element = design.element_mut(id).unwrap();
+        element.position = [0.9, 0.0];
+        element.rotation = 5.0;
+        element.kind = ElementKind::Shape {
+            shape: ShapeKind::Rectangle,
+            size: 0.8,
+            width: Some(2.0),
+            height: Some(0.5),
+        };
+
+        let image = render_trimmed_badge(&design, 400, 1).unwrap();
+
+        // The rectangle reaches past the left artwork edge, so its middle must be covered there.
+        assert_eq!(image.get_pixel(20, 190)[3], 255);
+        assert_eq!(image.get_pixel(380, 200)[3], 255);
+    }
 
     #[test]
     fn crop_pan_shifts_cover_window_without_changing_its_size() {

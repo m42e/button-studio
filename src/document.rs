@@ -25,11 +25,32 @@ impl SharedDocument {
     }
 
     pub fn snapshot(&self) -> Result<(Design, u64), String> {
-        let design = self.lock()?.clone();
-        Ok((design, self.revision.load(Ordering::Acquire)))
+        // Read the revision under the same lock, or it could belong to a newer design.
+        let design = self.lock()?;
+        Ok((design.clone(), self.revision()))
     }
 
-    pub fn mark_changed(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Apply an edit atomically. A failed edit leaves the document untouched, and the revision
+    /// changes under the same lock so a concurrent GUI publish cannot discard the edit.
+    pub fn update<T, E>(
+        &self,
+        edit: impl FnOnce(&mut Design) -> Result<T, E>,
+    ) -> Result<Result<T, E>, String> {
+        let mut design = self.lock()?;
+        let mut draft = design.clone();
+        let result = edit(&mut draft);
+        if result.is_ok() && draft != *design {
+            *design = draft;
+            self.mark_changed();
+        }
+        Ok(result)
+    }
+
+    fn mark_changed(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 

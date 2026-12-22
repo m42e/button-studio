@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub const PROJECT_VERSION: u32 = 11;
@@ -17,8 +18,9 @@ const BLEED_PER_SIDE_MM: f32 = 5.4;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageAsset {
     pub format: String,
+    /// Shared because designs are cloned for undo history, previews, and series entries.
     #[serde(with = "base64_bytes")]
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<PathBuf>,
 }
@@ -38,6 +40,7 @@ impl ImageAsset {
 mod base64_bytes {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
 
     pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -46,12 +49,15 @@ mod base64_bytes {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<Vec<u8>>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let encoded = String::deserialize(deserializer)?;
-        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+        STANDARD
+            .decode(encoded)
+            .map(Arc::new)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -359,9 +365,7 @@ impl Design {
                 ElementKind::QrCode { content, .. } => content,
                 _ => continue,
             };
-            for (variable, value) in values {
-                *content = content.replace(&format!("{{{{{variable}}}}}"), value);
-            }
+            *content = fill_placeholders(content, values);
         }
         personalized
     }
@@ -453,7 +457,7 @@ impl Design {
         let aspect_ratio = decoded.width() as f32 / decoded.height().max(1) as f32;
         self.assets.entry(asset_id.clone()).or_insert(ImageAsset {
             format: format.extensions_str()[0].to_owned(),
-            data,
+            data: Arc::new(data),
             source_path,
         });
         Ok((asset_id, aspect_ratio))
@@ -478,7 +482,7 @@ impl Design {
         let asset_id = asset_digest(&data);
         self.assets.entry(asset_id.clone()).or_insert(ImageAsset {
             format: "svg".into(),
-            data,
+            data: Arc::new(data),
             source_path: Some(path.to_owned()),
         });
         Ok((asset_id, size.width() / size.height()))
@@ -621,7 +625,7 @@ impl Design {
         for element in &mut self.elements {
             element.appearance.normalize();
             if let Some(name) = &mut element.name_override {
-                name.truncate(80);
+                truncate_bytes(name, 80);
                 if name.trim().is_empty() {
                     element.name_override = None;
                 }
@@ -642,7 +646,7 @@ impl Design {
                     curvature,
                     ..
                 } => {
-                    text.truncate(200);
+                    truncate_bytes(text, 200);
                     *font_size = font_size.clamp(0.025, 0.24);
                     *curvature = curvature.clamp(-1.0, 1.0);
                 }
@@ -669,7 +673,7 @@ impl Design {
                     *aspect_ratio = aspect_ratio.clamp(0.01, 100.0);
                 }
                 ElementKind::QrCode { content, size, .. } => {
-                    content.truncate(2_048);
+                    truncate_bytes(content, 2_048);
                     *size = size.clamp(0.08, 1.2);
                 }
             }
@@ -804,6 +808,33 @@ impl Design {
         self.next_id += 1;
         id
     }
+}
+
+/// Replace each `{{column}}` once. Inserted values are never scanned again, so the result does not
+/// depend on column order. Unknown placeholders stay in place for preflight to report.
+fn fill_placeholders(template: &str, values: &HashMap<String, String>) -> String {
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let Some(length) = rest[start + 2..].find("}}") else {
+            break;
+        };
+        let end = start + 2 + length + 2;
+        let key = &rest[start + 2..end - 2];
+        output.push_str(&rest[..start]);
+        match values.get(key).or_else(|| values.get(key.trim())) {
+            Some(value) => output.push_str(value),
+            None => output.push_str(&rest[start..end]),
+        }
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Shorten to at most `limit` bytes without splitting a character.
+fn truncate_bytes(value: &mut String, limit: usize) {
+    value.truncate(value.floor_char_boundary(limit));
 }
 
 fn asset_digest(data: &[u8]) -> String {
@@ -956,6 +987,39 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_non_ascii_content_is_shortened_on_a_character_boundary() {
+        let mut design = Design::default();
+        let text = design.add_text(format!("a{}", "ü".repeat(300)));
+        let qr = design.add_qr_code(format!("a{}", "ü".repeat(2_000)));
+        design.element_mut(text).unwrap().name_override = Some(format!("a{}", "ü".repeat(100)));
+
+        design.normalize_after_load();
+
+        let element = design.element(text).unwrap();
+        assert_eq!(element.name().len(), 79);
+        assert!(matches!(&element.kind, ElementKind::Text { text, .. } if text.len() == 199));
+        assert!(matches!(
+            &design.element(qr).unwrap().kind,
+            ElementKind::QrCode { content, .. } if content.len() == 2_047
+        ));
+    }
+
+    #[test]
+    fn personalization_never_expands_placeholders_inside_values() {
+        let mut design = Design::default();
+        let id = design.add_text("{{a}}/{{ b }}/{{missing}}/{{".into());
+        let values = HashMap::from([
+            ("a".to_owned(), "{{b}}".to_owned()),
+            ("b".to_owned(), "{{a}}".to_owned()),
+        ]);
+        let result = design.personalized(&values);
+        assert!(matches!(
+            &result.element(id).unwrap().kind,
+            ElementKind::Text { text, .. } if text == "{{b}}/{{a}}/{{missing}}/{{"
+        ));
+    }
 
     #[test]
     fn old_element_json_defaults_appearance_and_editing_metadata() {

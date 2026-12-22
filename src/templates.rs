@@ -3,12 +3,7 @@ use crate::{
     model::{Design, DesignColor, Element, ElementKind, ShapeKind, TextFont},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedPalette {
@@ -284,7 +279,6 @@ fn validate_style_font(font: Option<&TextFont>) -> Result<(), String> {
     Ok(())
 }
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let parent = path
         .parent()
@@ -292,38 +286,8 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("saved-design");
-    let (tmp, mut file) = loop {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), id));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "Could not create temporary file beside {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-    };
-    if let Err(error) = file.write_all(&bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Could not write {}: {error}", tmp.display()));
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Could not save {}: {error}", path.display()));
-    }
-    Ok(())
+    crate::storage::write_file(path, &bytes)
+        .map_err(|e| format!("Could not save {}: {e}", path.display()))
 }
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;

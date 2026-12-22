@@ -99,7 +99,57 @@ pub struct RowPreflight {
     pub issues: Vec<PreflightIssue>,
 }
 
+/// Results of validating and decoding the visible artwork. Personalization never changes assets,
+/// so a series computes this once instead of once per row.
+struct AssetFacts {
+    error: Option<String>,
+    /// Pixel dimensions of raster assets. Vector artwork has no fixed resolution.
+    dimensions: HashMap<String, (u32, u32)>,
+}
+
+impl AssetFacts {
+    fn new(design: &Design) -> Self {
+        let mut visible_design = design.clone();
+        visible_design.elements.retain(|element| element.visible);
+        let referenced = visible_design
+            .elements
+            .iter()
+            .filter_map(|element| match &element.kind {
+                ElementKind::Image { asset_id, .. } => Some(asset_id.clone()),
+                _ => None,
+            })
+            .chain(
+                visible_design
+                    .background_image
+                    .iter()
+                    .map(|image| image.asset_id.clone()),
+            )
+            .collect::<std::collections::HashSet<_>>();
+        visible_design
+            .assets
+            .retain(|id, _| referenced.contains(id));
+        let error = visible_design
+            .validate_assets()
+            .err()
+            .filter(|error| !error.starts_with("Project references missing image asset"));
+        let dimensions = visible_design
+            .assets
+            .iter()
+            .filter(|(_, asset)| asset.format != "svg")
+            .filter_map(|(id, asset)| {
+                let image = image::load_from_memory(&asset.data).ok()?;
+                Some((id.clone(), (image.width(), image.height())))
+            })
+            .collect();
+        Self { error, dimensions }
+    }
+}
+
 pub fn preflight_design(design: &Design) -> Vec<PreflightIssue> {
+    preflight_with_assets(design, &AssetFacts::new(design))
+}
+
+fn preflight_with_assets(design: &Design, assets: &AssetFacts) -> Vec<PreflightIssue> {
     let mut out = Vec::new();
     let mut issue = |severity, code, id, message: String| {
         out.push(PreflightIssue {
@@ -121,29 +171,8 @@ pub fn preflight_design(design: &Design) -> Vec<PreflightIssue> {
             );
         }
     }
-    let mut visible_design = design.clone();
-    visible_design.elements.retain(|element| element.visible);
-    let referenced = visible_design
-        .elements
-        .iter()
-        .filter_map(|element| match &element.kind {
-            ElementKind::Image { asset_id, .. } => Some(asset_id.clone()),
-            _ => None,
-        })
-        .chain(
-            visible_design
-                .background_image
-                .iter()
-                .map(|image| image.asset_id.clone()),
-        )
-        .collect::<std::collections::HashSet<_>>();
-    visible_design
-        .assets
-        .retain(|id, _| referenced.contains(id));
-    if let Err(error) = visible_design.validate_assets()
-        && !error.starts_with("Project references missing image asset")
-    {
-        issue(IssueSeverity::Error, "assets", None, error);
+    if let Some(error) = &assets.error {
+        issue(IssueSeverity::Error, "assets", None, error.clone());
     }
     if design
         .background_image
@@ -159,10 +188,9 @@ pub fn preflight_design(design: &Design) -> Vec<PreflightIssue> {
     }
     let artwork_diameter = design.artwork_diameter_mm();
     if let Some(background) = &design.background_image
-        && let Some(asset) = design.assets.get(&background.asset_id)
-        && let Ok(image) = image::load_from_memory(&asset.data)
+        && let Some(&(width, height)) = assets.dimensions.get(&background.asset_id)
     {
-        let pixels = image.width().min(image.height()) as f32;
+        let pixels = width.min(height) as f32;
         let dpi = pixels * 25.4 / artwork_diameter.max(0.01);
         if dpi < 300.0 {
             issue(
@@ -231,9 +259,7 @@ pub fn preflight_design(design: &Design) -> Vec<PreflightIssue> {
                 width,
                 aspect_ratio,
                 bleed_to_square,
-            } if let Some(asset) = design.assets.get(asset_id)
-                && let Ok(img) = image::load_from_memory(&asset.data) =>
-            {
+            } if let Some(&(pixel_width, pixel_height)) = assets.dimensions.get(asset_id) => {
                 let frame_width = design.artwork_diameter_mm() * width;
                 let frame_aspect = el
                     .appearance
@@ -265,16 +291,16 @@ pub fn preflight_design(design: &Design) -> Vec<PreflightIssue> {
                                 (frame_width * *aspect_ratio, frame_width)
                             }
                         } else if el.appearance.image_frame_aspect.is_some() {
-                            let scale = (frame_width / img.width().max(1) as f32)
-                                .min(frame_height / img.height().max(1) as f32);
-                            (img.width() as f32 * scale, img.height() as f32 * scale)
+                            let scale = (frame_width / pixel_width.max(1) as f32)
+                                .min(frame_height / pixel_height.max(1) as f32);
+                            (pixel_width as f32 * scale, pixel_height as f32 * scale)
                         } else {
                             (frame_width, frame_width / aspect_ratio.max(0.01))
                         }
                     }
                 };
-                let dpi = (img.width() as f32 * 25.4 / physical_width.max(0.01))
-                    .min(img.height() as f32 * 25.4 / physical_height.max(0.01));
+                let dpi = (pixel_width as f32 * 25.4 / physical_width.max(0.01))
+                    .min(pixel_height as f32 * 25.4 / physical_height.max(0.01));
                 if dpi < 300.0 {
                     issue(
                         IssueSeverity::Warning,
@@ -353,11 +379,12 @@ pub fn preflight_series(
     rows: &[HashMap<String, String>],
     first_row_number: usize,
 ) -> Vec<RowPreflight> {
+    let assets = AssetFacts::new(design);
     rows.iter()
         .enumerate()
         .map(|(i, row)| {
             let personalized = design.personalized(row);
-            let mut issues = preflight_design(&personalized);
+            let mut issues = preflight_with_assets(&personalized, &assets);
             for problem in &mut issues {
                 if problem.code == "unresolved_variable" {
                     problem.severity = IssueSeverity::Error;

@@ -25,7 +25,7 @@ quieter desktop layout and a print-oriented export path.
 - Trim-accurate preview plus a single labeled finished-edge guide on the canvas
 - Trim, bleed, and safe-area guides; export review with resolution checks and an A4 placement preview
 - PNG, JPEG, and WebP image import
-- SVG image import (flattened with an explicit notice) and SVG export with fidelity warnings
+- SVG and PDF artwork import as a single vector layer, and SVG export with fidelity warnings
 - Self-contained, human-readable `.buttonstudio` project save/load
 - Embedded project artwork previews for macOS Finder and Quick Look
 - Transparent PNG export sized at 300 DPI
@@ -73,7 +73,8 @@ Ada;Research;https://example.com/42
 Linus;Kernel;https://example.com/7
 ```
 
-Each column becomes a variable such as `{{name}}` or `{{url}}`. Select a text or QR layer and click a variable to append it to that layer, or type placeholders directly into its content. With series data loaded, **Export PDF** creates one button per CSV entry, keeps the standard A4 placement, and adds pages as needed. Remove the series data to return PDF export to its normal fill-the-page behavior.
+Each column becomes a variable such as `{{name}}` or `{{url}}`. Identical buttons,
+including copies, are embedded only once to keep the PDF small. Select a text or QR layer and click a variable to append it to that layer, or type placeholders directly into its content. With series data loaded, **Export PDF** creates one button per CSV entry, keeps the standard A4 placement, and adds pages as needed. Remove the series data to return PDF export to its normal fill-the-page behavior.
 
 ## Run
 

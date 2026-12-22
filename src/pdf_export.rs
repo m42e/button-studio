@@ -9,7 +9,12 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref};
-use std::{collections::HashMap, fmt::Write, fs, path::Path};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fmt::Write,
+    fs,
+    path::Path,
+};
 
 const POINTS_PER_MM: f32 = 72.0 / 25.4;
 const RASTER_DPI: f32 = 600.0;
@@ -33,12 +38,27 @@ pub fn export_pdf_series(
     }
     let layout = sheet_layout(design)?;
     let mut sheet = PrintSheet::new();
+    // Copies and rows with the same visible content share one embedded badge.
+    let mut badges = HashMap::new();
     for page_rows in rows.chunks(layout.len()) {
         let placements = page_rows
             .iter()
             .zip(&layout)
             .map(|(values, position)| {
-                let badge = sheet.add_badge(&design.personalized(values))?;
+                let personalized = design.personalized(values);
+                let content = personalized
+                    .elements
+                    .iter()
+                    .filter_map(|element| match &element.kind {
+                        ElementKind::Text { text, .. } => Some(text.clone()),
+                        ElementKind::QrCode { content, .. } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let badge = match badges.entry(content) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(sheet.add_badge(&personalized)?),
+                };
                 Ok((*position, badge))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -256,7 +276,7 @@ fn vector_href<'a>(
     if !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Invalid vector artwork asset ID".into());
     }
-    if let std::collections::hash_map::Entry::Vacant(entry) = sources.entry(id.to_owned()) {
+    if let Entry::Vacant(entry) = sources.entry(id.to_owned()) {
         entry.insert(parse_svg(&asset.data)?);
     }
     Ok(id)
@@ -326,6 +346,24 @@ mod tests {
     use crate::model::ShapeKind;
 
     #[test]
+    fn identical_series_buttons_share_one_embedded_badge() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut design = Design::default();
+        design.elements.clear();
+        design.add_text("{{name}}".into());
+        let row = |name: &str| HashMap::from([("name".to_owned(), name.to_owned())]);
+        let count = |rows: &[HashMap<String, String>]| {
+            let out = temp.path().join("series.pdf");
+            let summary = export_pdf_series(&design, rows, &out).unwrap();
+            assert_eq!(summary.buttons, rows.len());
+            image_streams(&lopdf::Document::load(&out).unwrap()).count()
+        };
+        let single = count(&[row("Ada")]);
+        assert_eq!(count(&[row("Ada"), row("Ada"), row("Ada")]), single);
+        assert_eq!(count(&[row("Ada"), row("Linus"), row("Ada")]), single * 2);
+    }
+
+    #[test]
     fn embedded_vector_artwork_stays_vector_in_sheet_and_series() {
         let temp = tempfile::tempdir().unwrap();
         let artwork = temp.path().join("artwork.svg");
@@ -344,7 +382,7 @@ mod tests {
         fs::remove_file(artwork).unwrap();
         let bytes = design.to_project_json().unwrap();
         let mut design = Design::from_project_json(&bytes, None).unwrap();
-        assert_eq!(design.asset(&asset).unwrap().data, source);
+        assert_eq!(design.asset(&asset).unwrap().data.as_slice(), source);
 
         let out = temp.path().join("sheet.pdf");
         export_pdf_sheet(&design, &out).unwrap();

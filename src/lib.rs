@@ -9,6 +9,7 @@ mod pdf_export;
 pub mod production;
 pub mod render;
 pub mod series;
+pub mod storage;
 pub mod svg;
 pub mod svg_import;
 pub mod templates;

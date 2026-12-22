@@ -135,7 +135,8 @@ pub fn export_svg(design: &Design) -> Result<SvgExport, String> {
                     _ => "image/png",
                 };
                 use base64::Engine;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&asset.data);
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(asset.data.as_slice());
                 let w = width * design.artwork_diameter_mm();
                 let h = w / aspect_ratio.max(0.01);
                 body.push_str(&format!("<image transform=\"{transform}\" x=\"{}\" y=\"{}\" width=\"{w}\" height=\"{h}\" opacity=\"{opacity}\" href=\"data:{mime};base64,{encoded}\"/>",-w/2.0,-h/2.0));

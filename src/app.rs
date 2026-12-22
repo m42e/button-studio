@@ -291,6 +291,9 @@ impl ButtonStudio {
     }
 
     fn sync_from_document(&mut self, context: &egui::Context) {
+        if self.document.revision() == self.document_revision {
+            return;
+        }
         let Ok((design, revision)) = self.document.snapshot() else {
             return;
         };
@@ -2091,7 +2094,7 @@ impl ButtonStudio {
                 return;
             }
         };
-        match fs::write(&path, json) {
+        match crate::storage::write_file(&path, &json) {
             Ok(()) => {
                 self.project_path = Some(path);
                 self.set_status("Project saved", false);

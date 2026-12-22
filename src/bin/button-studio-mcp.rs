@@ -3,6 +3,7 @@ use button_studio::{
     document::SharedDocument,
     model::{BackgroundStyle, Design, DesignColor, ElementKind, ShapeKind},
     render::{export_pdf_sheet, export_png, render_project_preview_png},
+    storage::write_file,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -14,7 +15,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path, sync::MutexGuard};
+use std::{fs, path::Path};
 
 #[derive(Clone)]
 pub struct ButtonStudioServer {
@@ -86,7 +87,7 @@ struct AddQrParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct AddImageParams {
-    /// PNG, JPEG, or WebP file to embed in the design.
+    /// PNG, JPEG, WebP, or SVG file to embed, or a PDF whose first page is embedded.
     path: String,
     /// Use the image as a cover-cropped background instead of an object.
     #[serde(default)]
@@ -189,8 +190,10 @@ impl ButtonStudioServer {
         Parameters(params): Parameters<NewDesignParams>,
     ) -> Result<CallToolResult, McpError> {
         validate_diameter(params.diameter_mm)?;
-        *self.lock()? = blank_design(params.diameter_mm);
-        self.changed();
+        self.edit(|design| {
+            *design = blank_design(params.diameter_mm);
+            Ok(())
+        })?;
         Ok(structured(
             json!({ "diameter_mm": params.diameter_mm, "objects": 0 }),
         ))
@@ -205,8 +208,10 @@ impl ButtonStudioServer {
         let bytes = fs::read(path).map_err(tool_error)?;
         let design = Design::from_project_json(&bytes, Some(path)).map_err(tool_error)?;
         let count = design.elements.len();
-        *self.lock()? = design;
-        self.changed();
+        self.edit(|current| {
+            *current = design;
+            Ok(())
+        })?;
         Ok(structured(json!({ "path": params.path, "objects": count })))
     }
 
@@ -217,12 +222,12 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<PathParams>,
     ) -> Result<CallToolResult, McpError> {
-        let design = self.lock()?;
+        let design = self.snapshot()?;
         let preview = render_project_preview_png(&design, 512).map_err(tool_error)?;
         let bytes = design
             .to_project_json_with_preview(Some((&preview, 512, 512)))
             .map_err(tool_error)?;
-        fs::write(&params.path, bytes).map_err(tool_error)?;
+        write_file(Path::new(&params.path), &bytes).map_err(tool_error)?;
         Ok(structured(
             json!({ "path": params.path, "format": "project" }),
         ))
@@ -232,7 +237,7 @@ impl ButtonStudioServer {
         description = "Return the current design as structured JSON, including object IDs and properties"
     )]
     fn get_design(&self) -> Result<CallToolResult, McpError> {
-        let value = serde_json::to_value(&*self.lock()?).map_err(tool_error)?;
+        let value = serde_json::to_value(self.snapshot()?).map_err(tool_error)?;
         Ok(structured(value))
     }
 
@@ -241,20 +246,19 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<AddTextParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut design = self.lock()?;
-        let id = design.add_text(params.text);
-        let update = apply_new_object(
-            &mut design,
-            id,
-            params.x,
-            params.y,
-            params.size,
-            None,
-            params.color,
-        );
-        self.changed();
-        update?;
-        Ok(object_result(&design, id))
+        self.edit(|design| {
+            let id = design.add_text(params.text);
+            apply_new_object(
+                design,
+                id,
+                params.x,
+                params.y,
+                params.size,
+                None,
+                params.color,
+            )?;
+            Ok(object_result(design, id))
+        })
     }
 
     #[tool(description = "Add a geometric shape object and return its ID")]
@@ -263,20 +267,19 @@ impl ButtonStudioServer {
         Parameters(params): Parameters<AddShapeParams>,
     ) -> Result<CallToolResult, McpError> {
         let shape = parse_shape(&params.shape)?;
-        let mut design = self.lock()?;
-        let id = design.add_shape(shape);
-        let update = apply_new_object(
-            &mut design,
-            id,
-            params.x,
-            params.y,
-            params.size,
-            None,
-            params.color,
-        );
-        self.changed();
-        update?;
-        Ok(object_result(&design, id))
+        self.edit(|design| {
+            let id = design.add_shape(shape);
+            apply_new_object(
+                design,
+                id,
+                params.x,
+                params.y,
+                params.size,
+                None,
+                params.color,
+            )?;
+            Ok(object_result(design, id))
+        })
     }
 
     #[tool(description = "Add a QR code object and return its ID")]
@@ -284,12 +287,11 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<AddQrParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut design = self.lock()?;
-        let id = design.add_qr_code(params.content);
-        let update = apply_new_object(&mut design, id, params.x, params.y, params.size, None, None);
-        self.changed();
-        update?;
-        Ok(object_result(&design, id))
+        self.edit(|design| {
+            let id = design.add_qr_code(params.content);
+            apply_new_object(design, id, params.x, params.y, params.size, None, None)?;
+            Ok(object_result(design, id))
+        })
     }
 
     #[tool(description = "Embed an image file as an image object or cover-cropped background")]
@@ -297,33 +299,32 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<AddImageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut design = self.lock()?;
-        let (asset_id, aspect_ratio) = design
+        // Reading and converting artwork can be slow, so do it before locking the document.
+        let mut imported = Design::default();
+        let (asset_id, aspect_ratio) = imported
             .import_asset_path(Path::new(&params.path))
             .map_err(tool_error)?;
-        let id = if params.background {
-            design.set_background_image(asset_id, aspect_ratio)
-        } else {
-            let id = design.add_image(asset_id, aspect_ratio);
-            apply_new_object(
-                &mut design,
-                id,
-                params.x,
-                params.y,
-                None,
-                params.width,
-                None,
-            )?;
-            if params.bleed_to_square
-                && let Some(ElementKind::Image {
-                    bleed_to_square, ..
-                }) = design.element_mut(id).map(|element| &mut element.kind)
-            {
-                *bleed_to_square = true;
+        let id = self.edit(|design| {
+            for (id, asset) in imported.assets {
+                design.assets.entry(id).or_insert(asset);
             }
-            id
-        };
-        self.changed();
+            if params.background {
+                return Ok(design.set_background_image(asset_id, aspect_ratio));
+            }
+            let id = design.add_image(asset_id, aspect_ratio);
+            apply_new_object(design, id, params.x, params.y, None, params.width, None)?;
+            if let Some(element) = design.element_mut(id) {
+                update_kind(
+                    &mut element.kind,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(params.bleed_to_square),
+                )?;
+            }
+            Ok(id)
+        })?;
         Ok(structured(
             json!({ "id": id, "background": params.background, "path": params.path }),
         ))
@@ -336,41 +337,40 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<UpdateObjectParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut design = self.lock()?;
-        let color = params.color.as_deref().map(parse_color).transpose()?;
-        let element = design
-            .element_mut(params.id)
-            .ok_or_else(|| invalid(format!("Object {} does not exist", params.id)))?;
-        if let Some(x) = params.x {
-            element.position[0] = finite(x, "x")?;
-        }
-        if let Some(y) = params.y {
-            element.position[1] = finite(y, "y")?;
-        }
-        if let Some(rotation) = params.rotation {
-            element.rotation = finite(rotation, "rotation")?;
-        }
-        if let Some(color) = color {
-            element.color = color;
-        }
-        if let Some(opacity) = params.opacity {
-            element.opacity = opacity;
-        }
-        if let Some(visible) = params.visible {
-            element.visible = visible;
-        }
-        let update = update_kind(
-            &mut element.kind,
-            params.content,
-            params.size,
-            params.width,
-            params.curvature,
-            params.bleed_to_square,
-        );
-        design.normalize_after_load();
-        self.changed();
-        update?;
-        Ok(object_result(&design, params.id))
+        self.edit(|design| {
+            let color = params.color.as_deref().map(parse_color).transpose()?;
+            let element = design
+                .element_mut(params.id)
+                .ok_or_else(|| invalid(format!("Object {} does not exist", params.id)))?;
+            if let Some(x) = params.x {
+                element.position[0] = finite(x, "x")?;
+            }
+            if let Some(y) = params.y {
+                element.position[1] = finite(y, "y")?;
+            }
+            if let Some(rotation) = params.rotation {
+                element.rotation = finite(rotation, "rotation")?;
+            }
+            if let Some(color) = color {
+                element.color = color;
+            }
+            if let Some(opacity) = params.opacity {
+                element.opacity = opacity;
+            }
+            if let Some(visible) = params.visible {
+                element.visible = visible;
+            }
+            update_kind(
+                &mut element.kind,
+                params.content,
+                params.size,
+                params.width,
+                params.curvature,
+                params.bleed_to_square,
+            )?;
+            design.normalize_after_load();
+            Ok(object_result(design, params.id))
+        })
     }
 
     #[tool(description = "Delete an object by ID")]
@@ -378,11 +378,13 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<ObjectIdParams>,
     ) -> Result<CallToolResult, McpError> {
-        let deleted = self.lock()?.delete(params.id);
-        if !deleted {
-            return Err(invalid(format!("Object {} does not exist", params.id)));
-        }
-        self.changed();
+        self.edit(|design| {
+            if design.delete(params.id) {
+                Ok(())
+            } else {
+                Err(invalid(format!("Object {} does not exist", params.id)))
+            }
+        })?;
         Ok(structured(json!({ "deleted": params.id })))
     }
 
@@ -391,12 +393,12 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<ObjectIdParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut design = self.lock()?;
-        let id = design
-            .duplicate(params.id)
-            .ok_or_else(|| invalid(format!("Object {} does not exist", params.id)))?;
-        self.changed();
-        Ok(object_result(&design, id))
+        self.edit(|design| {
+            let id = design
+                .duplicate(params.id)
+                .ok_or_else(|| invalid(format!("Object {} does not exist", params.id)))?;
+            Ok(object_result(design, id))
+        })
     }
 
     #[tool(description = "Move an object one layer toward the front or back")]
@@ -409,10 +411,7 @@ impl ButtonStudioServer {
             "back" => false,
             _ => return Err(invalid("direction must be front or back")),
         };
-        let moved = self.lock()?.move_layer(params.id, toward_front);
-        if moved {
-            self.changed();
-        }
+        let moved = self.edit(|design| Ok(design.move_layer(params.id, toward_front)))?;
         Ok(structured(
             json!({ "id": params.id, "moved": moved, "direction": params.direction }),
         ))
@@ -425,24 +424,25 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<DesignSettingsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut design = self.lock()?;
-        if let Some(diameter) = params.diameter_mm {
-            validate_diameter(diameter)?;
-            design.diameter_mm = diameter;
-        }
-        if let Some(color) = params.background_color {
-            design.background = parse_color(&color)?;
-        }
-        if let Some(style) = params.background_style {
-            design.background_style = parse_background_style(&style)?;
-        }
-        if params.clear_background_image {
-            design.background_image = None;
-        }
-        self.changed();
-        Ok(structured(
-            json!({ "diameter_mm": design.diameter_mm, "background_style": design.background_style.label() }),
-        ))
+        self.edit(|design| {
+            if let Some(diameter) = params.diameter_mm {
+                validate_diameter(diameter)?;
+                design.diameter_mm = diameter;
+            }
+            if let Some(color) = params.background_color {
+                design.background = parse_color(&color)?;
+            }
+            if let Some(style) = params.background_style {
+                design.background_style = parse_background_style(&style)?;
+            }
+            if params.clear_background_image {
+                design.background_image = None;
+            }
+            Ok(structured(json!({
+                "diameter_mm": design.diameter_mm,
+                "background_style": design.background_style.label(),
+            })))
+        })
     }
 
     #[tool(
@@ -452,7 +452,7 @@ impl ButtonStudioServer {
         &self,
         Parameters(params): Parameters<ExportParams>,
     ) -> Result<CallToolResult, McpError> {
-        let design = self.lock()?;
+        let design = self.snapshot()?;
         let result = match params.format.as_str() {
             "png" => {
                 json!({ "pixels": export_png(&design, Path::new(&params.path)).map_err(tool_error)? })
@@ -465,7 +465,7 @@ impl ButtonStudioServer {
                 let bytes = design
                     .to_project_json_with_preview(Some((&preview, 512, 512)))
                     .map_err(tool_error)?;
-                fs::write(&params.path, bytes).map_err(tool_error)?;
+                write_file(Path::new(&params.path), &bytes).map_err(tool_error)?;
                 json!({})
             }
             _ => return Err(invalid("format must be png, pdf, or project")),
@@ -483,7 +483,7 @@ impl ButtonStudioServer {
         if !(128..=2048).contains(&params.size) {
             return Err(invalid("size must be between 128 and 2048"));
         }
-        let design = self.lock()?;
+        let design = self.snapshot()?;
         let png = render_project_preview_png(&design, params.size).map_err(tool_error)?;
         Ok(CallToolResult::success(vec![
             ContentBlock::text(format!("{} x {} PNG snapshot", params.size, params.size)),
@@ -503,14 +503,21 @@ impl ButtonStudioServer {
         Self { document }
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Design>, McpError> {
+    /// A copy to read or render, so slow work never blocks the GUI on the document lock.
+    fn snapshot(&self) -> Result<Design, McpError> {
         self.document
-            .lock()
+            .snapshot()
+            .map(|(design, _)| design)
             .map_err(|error| McpError::internal_error(error, None))
     }
 
-    fn changed(&self) {
-        self.document.mark_changed();
+    fn edit<T>(
+        &self,
+        edit: impl FnOnce(&mut Design) -> Result<T, McpError>,
+    ) -> Result<T, McpError> {
+        self.document
+            .update(edit)
+            .map_err(|error| McpError::internal_error(error, None))?
     }
 }
 
@@ -651,8 +658,8 @@ fn parse_background_style(value: &str) -> Result<BackgroundStyle, McpError> {
 
 fn parse_color(value: &str) -> Result<DesignColor, McpError> {
     let hex = value.strip_prefix('#').unwrap_or(value);
-    if hex.len() != 6 && hex.len() != 8 {
-        return Err(invalid("color must be #RRGGBB or #RRGGBBAA"));
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("color must be hexadecimal #RRGGBB or #RRGGBBAA"));
     }
     let byte = |offset| {
         u8::from_str_radix(&hex[offset..offset + 2], 16)
@@ -712,6 +719,41 @@ pub async fn run(server: ButtonStudioServer) -> Result<(), Box<dyn std::error::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_ascii_colors_are_rejected_without_panicking() {
+        assert!(parse_color("aé123").is_err());
+        assert!(parse_color("+1+2+3").is_err());
+    }
+
+    #[test]
+    fn rejected_edits_leave_the_document_and_revision_unchanged() {
+        let document = SharedDocument::new(blank_design(59));
+        let server = ButtonStudioServer::with_document(document.clone());
+        let before = document.snapshot().unwrap();
+        assert!(
+            server
+                .add_text(Parameters(AddTextParams {
+                    text: "nope".into(),
+                    x: None,
+                    y: None,
+                    size: None,
+                    color: Some("nope".into()),
+                }))
+                .is_err()
+        );
+        assert!(
+            server
+                .set_design(Parameters(DesignSettingsParams {
+                    diameter_mm: Some(25),
+                    background_color: Some("nope".into()),
+                    background_style: None,
+                    clear_background_image: false,
+                }))
+                .is_err()
+        );
+        assert_eq!(document.snapshot().unwrap(), before);
+    }
 
     fn temp_dir() -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
@@ -774,7 +816,7 @@ mod tests {
             }))
             .unwrap();
 
-        let design = server.lock().unwrap();
+        let design = server.snapshot().unwrap();
         let element = design.element(1).unwrap();
         assert_eq!(element.rotation, 12.0);
         assert_eq!(element.opacity, 220);
