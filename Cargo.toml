@@ -17,7 +17,9 @@ fontdb = "0.23.0"
 iconflow = { version = "1.0.0", features = ["pack-lucide"] }
 image = "0.25.10"
 imageproc = "0.27.0"
-printpdf = { version = "0.8.2", default-features = false }
+pdf-writer = "0.12.1"
+svg2pdf = "0.13.0"
+tempfile = "3.27.0"
 qrcode = "0.14.1"
 rfd = "0.17.2"
 resvg = "0.45.1"
@@ -39,3 +41,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 	"NSAppleEventDescriptor",
 	"NSAppleEventManager",
 ] }
+
+[dev-dependencies]
+lopdf = "0.35.0"

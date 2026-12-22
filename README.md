@@ -170,12 +170,16 @@ instead of silently changing the design.
 PNG exports include the circular artwork and wrap/bleed at 300 DPI, with transparency
 outside the artwork circle. A 59 mm button has a 69.8 mm artwork diameter including
 5.4 mm of wrap/bleed per side and exports at 824 × 824 pixels. The product preview
-shows the finished 59 mm face. PDF sheets place the full artwork at its physical
-size; print at 100% rather than scaling to fit the page.
+shows the finished 59 mm face. A4 sheet and series PDFs use lossless 600 DPI
+for raster layers and retain supported vector artwork at its physical size.
+Print at 100% to preserve that size.
 
-SVG import renders artwork to a self-contained PNG at 2048 pixels on the longest
-side. SVG export keeps supported content as vectors; designs using features that
-cannot be represented faithfully use an embedded image with an explicit notice.
+Import an SVG or the first page of a PDF through Add Image or the backdrop
+picker. Install Poppler so `pdftocairo` is available for PDF import
+(`brew install poppler` on macOS). The project embeds the SVG artwork, including
+the SVG converted from a PDF. Each import is a single layer. Some source filters
+and image effects such as edge bleed require raster rendering. SVG export keeps
+supported content as vectors and reports when it uses a raster fallback.
 Keep the `.buttonstudio` project for fully editable design state.
 
 Archivo Black is bundled under the SIL Open Font License; see

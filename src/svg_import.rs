@@ -1,11 +1,8 @@
-//! SVG import deliberately creates a single embedded raster image. Native
-//! vector editing remains in the source application; project assets are portable.
-
 use std::borrow::Cow;
 
-pub const IMPORT_NOTICE: &str = "SVG artwork will be imported as one image at 2048 pixels on its longest side. Individual paths and text will not be editable. Check the preview against the original before printing.";
+pub const IMPORT_NOTICE: &str = "SVG and the first page of a PDF import as a single artwork layer. PDF import requires Poppler (pdftocairo).";
 
-pub fn rasterize_svg(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub fn parse_svg(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
     let xml = std::str::from_utf8(bytes).map_err(|_| "SVG must be UTF-8 XML".to_owned())?;
     let xml = strip_doctype(xml)?;
     let document = roxmltree::Document::parse(xml.as_ref())
@@ -32,13 +29,35 @@ pub fn rasterize_svg(bytes: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
     }
-    let mut options = resvg::usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    options
-        .fontdb_mut()
-        .load_font_data(include_bytes!("../assets/fonts/ArchivoBlack-Regular.ttf").to_vec());
-    let tree = resvg::usvg::Tree::from_data(xml.as_bytes(), &options)
-        .map_err(|error| format!("Could not render SVG: {error}"))?;
+    resvg::usvg::Tree::from_data(xml.as_bytes(), &svg_options())
+        .map_err(|error| format!("Could not render SVG: {error}"))
+}
+
+pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
+    static FONTS: std::sync::OnceLock<std::sync::Arc<fontdb::Database>> =
+        std::sync::OnceLock::new();
+    let fontdb = FONTS.get_or_init(|| {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_system_fonts();
+        fonts.load_font_data(include_bytes!("../assets/fonts/ArchivoBlack-Regular.ttf").to_vec());
+        std::sync::Arc::new(fonts)
+    });
+    resvg::usvg::Options {
+        fontdb: fontdb.clone(),
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn rasterize_svg(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let tree = parse_svg(bytes)?;
+    rasterize_tree(&tree)
+}
+
+pub fn rasterize_tree(tree: &resvg::usvg::Tree) -> Result<Vec<u8>, String> {
     let size = tree.size();
     let scale = 2048.0 / size.width().max(size.height());
     let width = (size.width() * scale).round().max(1.0) as u32;
@@ -46,13 +65,38 @@ pub fn rasterize_svg(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "Could not allocate SVG preview".to_owned())?;
     resvg::render(
-        &tree,
+        tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
     pixmap
         .encode_png()
         .map_err(|error| format!("Could not encode SVG image: {error}"))
+}
+
+/// Convert page one to portable SVG using Poppler's vector output.
+pub fn pdf_to_svg(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let input = temp.path().join("input.pdf");
+    let output = temp.path().join("page.svg");
+    std::fs::write(&input, bytes).map_err(|error| error.to_string())?;
+    let program = ["/opt/homebrew/bin/pdftocairo", "/usr/local/bin/pdftocairo"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap_or("pdftocairo");
+    let result = std::process::Command::new(program)
+        .args(["-svg", "-f", "1", "-l", "1"])
+        .arg(&input)
+        .arg(&output)
+        .output()
+        .map_err(|error| format!("PDF import requires Poppler's pdftocairo: {error}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "Could not import PDF page one: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    std::fs::read(output).map_err(|error| format!("Could not read converted PDF artwork: {error}"))
 }
 
 /// Remove the optional XML DTD declaration without resolving external DTDs.

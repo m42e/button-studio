@@ -1561,7 +1561,7 @@ impl ButtonStudio {
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            for format in ["PNG", "JPEG", "WEBP", "SVG"] {
+            for format in ["PNG", "JPEG", "WEBP", "SVG", "PDF"] {
                 ui.label(
                     RichText::new(format)
                         .size(10.0)
@@ -1572,7 +1572,7 @@ impl ButtonStudio {
             }
         });
         ui.label(
-            RichText::new("SVG imports as one raster image.")
+            RichText::new("SVG and PDF import as artwork layers.")
                 .size(10.0)
                 .color(MUTED),
         )
@@ -1954,7 +1954,7 @@ impl ButtonStudio {
 
     fn import_image(&mut self, context: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "svg"])
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "svg", "pdf"])
             .pick_file()
         else {
             return;
@@ -1971,7 +1971,7 @@ impl ButtonStudio {
         let texture = self
             .design
             .asset(&asset_id)
-            .and_then(|asset| load_texture(context, &asset_id, &asset.data));
+            .and_then(|asset| load_texture(context, &asset_id, asset));
         match texture {
             Ok(texture) => {
                 let id = self.design.add_image(asset_id.clone(), aspect_ratio);
@@ -1990,7 +1990,7 @@ impl ButtonStudio {
 
     fn import_background_image(&mut self, context: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "svg"])
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "svg", "pdf"])
             .pick_file()
         else {
             return;
@@ -2007,7 +2007,7 @@ impl ButtonStudio {
         let texture = match self
             .design
             .asset(&asset_id)
-            .and_then(|asset| load_texture(context, &asset_id, &asset.data))
+            .and_then(|asset| load_texture(context, &asset_id, asset))
         {
             Ok(texture) => texture,
             Err(error) => {
@@ -2131,15 +2131,9 @@ impl ButtonStudio {
 
     fn reload_textures(&mut self, context: &egui::Context) {
         self.textures.clear();
-        let assets = self
-            .design
-            .assets
-            .iter()
-            .map(|(asset_id, asset)| (asset_id.clone(), asset.data.clone()))
-            .collect::<Vec<_>>();
-        for (asset_id, data) in assets {
-            if let Ok(texture) = load_texture(context, &asset_id, &data) {
-                self.textures.insert(asset_id, texture);
+        for (asset_id, asset) in &self.design.assets {
+            if let Ok(texture) = load_texture(context, asset_id, asset) {
+                self.textures.insert(asset_id.clone(), texture);
             }
         }
     }
@@ -2611,7 +2605,7 @@ impl ButtonStudio {
                     columns[1].label(format!("Trim size: {} mm diameter", design.diameter_mm));
                     columns[1].label(format!("Artwork including bleed: {:.1} mm diameter", design.artwork_diameter_mm()));
                     columns[1].label(format!("PNG basis: {pixels} × {pixels} px · 300 DPI"));
-                    columns[1].label("PDF sheet: A4 · 210 × 297 mm · centered button layout");
+                    columns[1].label("PDF sheet: A4 · 600 DPI raster layers");
                     columns[1].add_space(8.0);
 
                     if kind == ExportKind::PdfSeries && let Some(data) = &series {

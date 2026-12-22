@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const PROJECT_VERSION: u32 = 10;
+pub const PROJECT_VERSION: u32 = 11;
 pub const ELEMENT_POSITION_LIMIT: f32 = 1.0;
 pub const IMAGE_WIDTH_LIMIT: f32 = 4.0;
 const HISTORY_LIMIT: usize = 80;
@@ -21,6 +21,18 @@ pub struct ImageAsset {
     pub data: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<PathBuf>,
+}
+
+impl ImageAsset {
+    pub fn decode(&self) -> Result<image::DynamicImage, String> {
+        if self.format == "svg" {
+            let png = crate::svg_import::rasterize_svg(&self.data)?;
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        } else {
+            image::load_from_memory(&self.data)
+        }
+        .map_err(|error| error.to_string())
+    }
 }
 
 mod base64_bytes {
@@ -450,16 +462,26 @@ impl Design {
     pub fn import_asset_path(&mut self, path: &Path) -> Result<(String, f32), String> {
         let data = fs::read(path)
             .map_err(|error| format!("Could not read image {}: {error}", path.display()))?;
-        let data = if path
+        let extension = path
             .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-        {
-            crate::svg_import::rasterize_svg(&data)?
-        } else {
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let data = if extension.eq_ignore_ascii_case("pdf") {
+            crate::svg_import::pdf_to_svg(&data)?
+        } else if extension.eq_ignore_ascii_case("svg") {
             data
+        } else {
+            return self.import_asset(data, Some(path.to_owned()));
         };
-        self.import_asset(data, Some(path.to_owned()))
+        let tree = crate::svg_import::parse_svg(&data)?;
+        let size = tree.size();
+        let asset_id = asset_digest(&data);
+        self.assets.entry(asset_id.clone()).or_insert(ImageAsset {
+            format: "svg".into(),
+            data,
+            source_path: Some(path.to_owned()),
+        });
+        Ok((asset_id, size.width() / size.height()))
     }
 
     pub fn add_image(&mut self, asset_id: String, aspect_ratio: f32) -> u64 {
@@ -698,8 +720,12 @@ impl Design {
                     "Embedded image asset {asset_id} is corrupt (digest mismatch)"
                 ));
             }
-            image::load_from_memory(&asset.data)
-                .map_err(|error| format!("Embedded image asset {asset_id} is invalid: {error}"))?;
+            if asset.format == "svg" {
+                crate::svg_import::parse_svg(&asset.data).map(|_| ())
+            } else {
+                asset.decode().map(|_| ())
+            }
+            .map_err(|error| format!("Embedded image asset {asset_id} is invalid: {error}"))?;
         }
         for asset_id in self.referenced_asset_ids() {
             self.asset(asset_id)?;

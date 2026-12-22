@@ -131,6 +131,7 @@ pub fn export_svg(design: &Design) -> Result<SvgExport, String> {
                     "jpg" | "jpeg" => "image/jpeg",
                     "gif" => "image/gif",
                     "webp" => "image/webp",
+                    "svg" => "image/svg+xml",
                     _ => "image/png",
                 };
                 use base64::Engine;

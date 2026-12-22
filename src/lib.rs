@@ -5,6 +5,7 @@ pub mod document;
 pub mod editor;
 pub mod fonts;
 pub mod model;
+mod pdf_export;
 pub mod production;
 pub mod render;
 pub mod series;

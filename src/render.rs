@@ -1,6 +1,6 @@
 use crate::appearance::ImageFit;
 use crate::model::{
-    BackgroundStyle, Design, DesignColor, Element, ElementKind, ShapeKind, TextFont,
+    BackgroundStyle, Design, DesignColor, Element, ElementKind, ImageAsset, ShapeKind, TextFont,
 };
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, Shape, Stroke, StrokeKind,
@@ -13,12 +13,8 @@ use imageproc::{
     geometric_transformations::{Border, Interpolation, rotate_about_center_no_crop},
     point::Point,
 };
-use printpdf::{
-    Mm, Op, PdfDocument, PdfPage, PdfSaveOptions, Pt, RawImage, RawImageData, RawImageFormat,
-    XObjectTransform,
-};
 use qrcode::{Color, QrCode};
-use std::{cell::RefCell, collections::HashMap, fs, io::Cursor, path::Path};
+use std::{cell::RefCell, collections::HashMap, io::Cursor, path::Path};
 
 const EXPORT_DPI: f32 = 300.0;
 const EXPORT_SUPERSAMPLE: u32 = 2;
@@ -38,9 +34,10 @@ pub struct PdfExportSummary {
 pub fn load_texture(
     context: &egui::Context,
     asset_id: &str,
-    data: &[u8],
+    asset: &ImageAsset,
 ) -> Result<TextureHandle, String> {
-    let decoded = image::load_from_memory(data)
+    let decoded = asset
+        .decode()
         .map_err(|error| format!("Could not decode embedded image {asset_id}: {error}"))?
         .to_rgba8();
     let size = [decoded.width() as usize, decoded.height() as usize];
@@ -424,100 +421,7 @@ pub fn render_project_preview_png(design: &Design, output_size: u32) -> Result<V
     Ok(bytes.into_inner())
 }
 
-pub fn export_pdf_sheet(design: &Design, path: &Path) -> Result<usize, String> {
-    let output_size = export_pixel_size(design);
-    let output = render_trimmed_badge(design, output_size, EXPORT_SUPERSAMPLE)?;
-    let mut document = PdfDocument::new("Button Designer print sheet");
-    let image_id = document.add_image(&RawImage {
-        pixels: RawImageData::U8(output.into_raw()),
-        width: output_size as usize,
-        height: output_size as usize,
-        data_format: RawImageFormat::RGBA8,
-        tag: Vec::new(),
-    });
-    let layout = pdf_sheet_layout(design.artwork_diameter_mm());
-    if layout.is_empty() {
-        return Err("Button artwork is too large for an A4 page".to_owned());
-    }
-
-    let unrounded_pixels = design.artwork_diameter_mm() / 25.4 * EXPORT_DPI;
-    let pixel_rounding_scale = unrounded_pixels / output_size as f32;
-    let operations = layout
-        .iter()
-        .map(|position| Op::UseXobject {
-            id: image_id.clone(),
-            transform: XObjectTransform {
-                translate_x: Some(Pt::from(Mm(position[0]))),
-                translate_y: Some(Pt::from(Mm(position[1]))),
-                scale_x: Some(pixel_rounding_scale),
-                scale_y: Some(pixel_rounding_scale),
-                dpi: Some(EXPORT_DPI),
-                ..Default::default()
-            },
-        })
-        .collect();
-    let page = PdfPage::new(Mm(A4_WIDTH_MM), Mm(A4_HEIGHT_MM), operations);
-    let bytes = document
-        .with_pages(vec![page])
-        .save(&PdfSaveOptions::default(), &mut Vec::new());
-    fs::write(path, bytes).map_err(|error| format!("Could not save PDF: {error}"))?;
-    Ok(layout.len())
-}
-
-pub fn export_pdf_series(
-    design: &Design,
-    rows: &[HashMap<String, String>],
-    path: &Path,
-) -> Result<PdfExportSummary, String> {
-    if rows.is_empty() {
-        return Err("Import at least one CSV entry before exporting a series".to_owned());
-    }
-    let layout = pdf_sheet_layout(design.artwork_diameter_mm());
-    if layout.is_empty() {
-        return Err("Button artwork is too large for an A4 page".to_owned());
-    }
-
-    let output_size = export_pixel_size(design);
-    let unrounded_pixels = design.artwork_diameter_mm() / 25.4 * EXPORT_DPI;
-    let pixel_rounding_scale = unrounded_pixels / output_size as f32;
-    let mut document = PdfDocument::new("Button Designer series print");
-    let mut pages = Vec::new();
-    for page_rows in rows.chunks(layout.len()) {
-        let mut operations = Vec::with_capacity(page_rows.len());
-        for (values, position) in page_rows.iter().zip(&layout) {
-            let personalized = design.personalized(values);
-            let output = render_trimmed_badge(&personalized, output_size, EXPORT_SUPERSAMPLE)?;
-            let image_id = document.add_image(&RawImage {
-                pixels: RawImageData::U8(output.into_raw()),
-                width: output_size as usize,
-                height: output_size as usize,
-                data_format: RawImageFormat::RGBA8,
-                tag: Vec::new(),
-            });
-            operations.push(Op::UseXobject {
-                id: image_id,
-                transform: XObjectTransform {
-                    translate_x: Some(Pt::from(Mm(position[0]))),
-                    translate_y: Some(Pt::from(Mm(position[1]))),
-                    scale_x: Some(pixel_rounding_scale),
-                    scale_y: Some(pixel_rounding_scale),
-                    dpi: Some(EXPORT_DPI),
-                    ..Default::default()
-                },
-            });
-        }
-        pages.push(PdfPage::new(Mm(A4_WIDTH_MM), Mm(A4_HEIGHT_MM), operations));
-    }
-    let page_count = pages.len();
-    let bytes = document
-        .with_pages(pages)
-        .save(&PdfSaveOptions::default(), &mut Vec::new());
-    fs::write(path, bytes).map_err(|error| format!("Could not save PDF: {error}"))?;
-    Ok(PdfExportSummary {
-        buttons: rows.len(),
-        pages: page_count,
-    })
-}
+pub use crate::pdf_export::{export_pdf_series, export_pdf_sheet};
 
 pub(crate) fn pdf_sheet_layout(artwork_diameter_mm: f32) -> Vec<[f32; 2]> {
     let available_width = A4_WIDTH_MM - PDF_MARGIN_MM * 2.0;
@@ -740,7 +644,11 @@ fn cover_uv_radii(aspect_ratio: f32) -> (f32, f32) {
     }
 }
 
-fn image_crop_uv(source_aspect: f32, frame_aspect: f32, pan: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+pub(crate) fn image_crop_uv(
+    source_aspect: f32,
+    frame_aspect: f32,
+    pan: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
     let relative_aspect = source_aspect.max(0.01) / frame_aspect.max(0.01);
     let (uw, vh) = if relative_aspect >= 1.0 {
         (1.0 / relative_aspect, 1.0)
@@ -2025,7 +1933,8 @@ fn decoded_asset<'a>(
 ) -> Result<&'a RgbaImage, String> {
     if !decoded_assets.contains_key(asset_id) {
         let asset = design.asset(asset_id)?;
-        let decoded = image::load_from_memory(&asset.data)
+        let decoded = asset
+            .decode()
             .map_err(|error| format!("Could not decode embedded image {asset_id}: {error}"))?
             .to_rgba8();
         decoded_assets.insert(asset_id.to_owned(), decoded);
