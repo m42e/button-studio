@@ -1,4 +1,8 @@
-use crate::model::DesignColor;
+use crate::{
+    app::{property_row as row, slider_row},
+    model::{DesignColor, Element, ElementKind, ShapeKind},
+};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 /// Per-element visual refinements. Missing values retain the legacy element style.
@@ -77,152 +81,129 @@ impl Appearance {
     }
 }
 
-/// Appearance controls shared by the selected-element panel. `artwork_mm` is
-/// the full artwork diameter including bleed and is used for physical-width labels.
-pub fn controls(
-    ui: &mut eframe::egui::Ui,
-    element: &mut crate::model::Element,
-    artwork_mm: f32,
-) -> bool {
-    use eframe::egui::{ComboBox, Slider};
-    let mut changed = false;
-    let body = eframe::egui::CollapsingHeader::new("Appearance")
-        .default_open(false)
-        .show(ui, |ui| {
-            let appearance = &mut element.appearance;
-            let mut outlined = appearance.outline.is_some();
-            if ui.checkbox(&mut outlined, "Outline").changed() {
-                appearance.outline = outlined.then_some(DesignColor::INK);
-                if outlined && appearance.outline_width <= 0.0 {
-                    appearance.outline_width = 0.003;
-                } else if !outlined {
-                    appearance.outline_width = 0.0;
+/// `artwork_mm` is the full artwork diameter including bleed.
+pub(crate) fn outline_controls(ui: &mut egui::Ui, element: &mut Element, artwork_mm: f32) {
+    let appearance = &mut element.appearance;
+    let mut outlined = appearance.outline.is_some();
+    if ui.checkbox(&mut outlined, "Draw an outline").changed() {
+        appearance.outline = outlined.then_some(DesignColor::INK);
+        if outlined && appearance.outline_width <= 0.0 {
+            appearance.outline_width = 0.5 / artwork_mm.max(1.0);
+        } else if !outlined {
+            appearance.outline_width = 0.0;
+        }
+    }
+    if let Some(color) = &mut appearance.outline {
+        row(ui, "Color", |ui| {
+            crate::color::edit_design_color(ui, color);
+        });
+        let mut width_mm = appearance.outline_width * artwork_mm;
+        if slider_row(ui, "Width", &mut width_mm, 0.0..=5.0, 2, " mm") {
+            appearance.outline_width = (width_mm / artwork_mm.max(1.0)).clamp(0.0, 0.25);
+        }
+    }
+}
+
+pub(crate) fn corner_controls(ui: &mut egui::Ui, element: &mut Element, artwork_mm: f32) {
+    if !matches!(
+        element.kind,
+        ElementKind::Shape {
+            shape: ShapeKind::Rectangle,
+            ..
+        }
+    ) {
+        return;
+    }
+    let mut corner_mm = element.appearance.corner_radius * artwork_mm;
+    let range = 0.0..=artwork_mm.min(30.0);
+    if slider_row(ui, "Corners", &mut corner_mm, range, 1, " mm") {
+        element.appearance.corner_radius = (corner_mm / artwork_mm.max(1.0)).clamp(0.0, 0.5);
+    }
+}
+
+/// Alignment and spacing. They only apply to straight text.
+pub(crate) fn text_controls(ui: &mut egui::Ui, element: &mut Element) {
+    let ElementKind::Text {
+        text, curvature, ..
+    } = &element.kind
+    else {
+        return;
+    };
+    if curvature.abs() > f32::EPSILON {
+        return;
+    }
+    let multiline = text.contains('\n');
+    let appearance = &mut element.appearance;
+    if multiline {
+        row(ui, "Align", |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (alignment, label) in [
+                (TextAlignment::Start, "Left"),
+                (TextAlignment::Center, "Center"),
+                (TextAlignment::End, "Right"),
+            ] {
+                let selected = appearance.text_alignment == alignment;
+                let button = egui::Button::selectable(selected, label).frame_when_inactive(true);
+                if ui.add(button).clicked() {
+                    appearance.text_alignment = alignment;
                 }
-                changed = true;
-            }
-            if outlined {
-                if let Some(color) = &mut appearance.outline {
-                    changed |= crate::color::edit_design_color(ui, color);
-                }
-                let mut outline_mm = appearance.outline_width * artwork_mm;
-                if ui
-                    .add(
-                        Slider::new(&mut outline_mm, 0.0..=5.0)
-                            .suffix(" mm")
-                            .text("Outline width"),
-                    )
-                    .changed()
-                {
-                    appearance.outline_width = (outline_mm / artwork_mm.max(1.0)).clamp(0.0, 0.25);
-                    changed = true;
-                }
-            }
-            match &element.kind {
-                crate::model::ElementKind::Shape {
-                    shape: crate::model::ShapeKind::Rectangle,
-                    ..
-                } => {
-                    let mut corner_mm = appearance.corner_radius * artwork_mm;
-                    if ui
-                        .add(
-                            Slider::new(&mut corner_mm, 0.0..=artwork_mm.min(30.0))
-                                .suffix(" mm")
-                                .text("Corner radius"),
-                        )
-                        .changed()
-                    {
-                        appearance.corner_radius =
-                            (corner_mm / artwork_mm.max(1.0)).clamp(0.0, 0.5);
-                        changed = true;
-                    }
-                }
-                crate::model::ElementKind::Text { curvature, .. }
-                    if curvature.abs() <= f32::EPSILON =>
-                {
-                    ComboBox::from_id_salt(("text-align", element.id))
-                        .selected_text(format!("{:?}", appearance.text_alignment))
-                        .show_ui(ui, |ui| {
-                            for alignment in [
-                                TextAlignment::Start,
-                                TextAlignment::Center,
-                                TextAlignment::End,
-                            ] {
-                                changed |= ui
-                                    .selectable_value(
-                                        &mut appearance.text_alignment,
-                                        alignment,
-                                        format!("{alignment:?}"),
-                                    )
-                                    .changed();
-                            }
-                        });
-                    changed |= ui
-                        .add(
-                            Slider::new(&mut appearance.line_spacing, 0.5..=2.0)
-                                .text("Line spacing"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            Slider::new(&mut appearance.letter_spacing, -20.0..=50.0)
-                                .text("Letter spacing"),
-                        )
-                        .changed();
-                }
-                crate::model::ElementKind::Image { .. } => {
-                    ComboBox::from_id_salt(("image-fit", element.id))
-                        .selected_text(format!("{:?}", appearance.image_fit))
-                        .show_ui(ui, |ui| {
-                            for fit in [ImageFit::Contain, ImageFit::Cover] {
-                                changed |= ui
-                                    .selectable_value(
-                                        &mut appearance.image_fit,
-                                        fit,
-                                        format!("{fit:?}"),
-                                    )
-                                    .changed();
-                            }
-                        });
-                    let mut custom_frame = appearance.image_frame_aspect.is_some();
-                    if ui
-                        .checkbox(&mut custom_frame, "Custom image frame")
-                        .changed()
-                    {
-                        appearance.image_frame_aspect = custom_frame.then_some(1.0);
-                        changed = true;
-                    }
-                    if let Some(aspect) = &mut appearance.image_frame_aspect {
-                        changed |= ui
-                            .add(Slider::new(aspect, 0.25..=4.0).text("Frame aspect"))
-                            .changed();
-                    }
-                    if appearance.image_fit == ImageFit::Cover {
-                        changed |= ui
-                            .add(
-                                Slider::new(&mut appearance.crop_pan[0], -1.0..=1.0)
-                                    .text("Crop horizontal"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                Slider::new(&mut appearance.crop_pan[1], -1.0..=1.0)
-                                    .text("Crop vertical"),
-                            )
-                            .changed();
-                        if ui.button("Reset crop").clicked() {
-                            appearance.crop_pan = [0.0, 0.0];
-                            changed = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if artwork_mm <= 0.0 {
-                ui.label("Physical sizing unavailable");
             }
         });
-    let _ = body;
-    changed
+        slider_row(
+            ui,
+            "Lines",
+            &mut appearance.line_spacing,
+            0.5..=2.0,
+            2,
+            " ×",
+        );
+    }
+    slider_row(
+        ui,
+        "Letters",
+        &mut appearance.letter_spacing,
+        -20.0..=50.0,
+        1,
+        "",
+    );
+}
+
+pub(crate) fn image_controls(ui: &mut egui::Ui, element: &mut Element) {
+    let appearance = &mut element.appearance;
+    row(ui, "Fit", |ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (fit, label, hint) in [
+            (ImageFit::Contain, "Whole image", "Show all of the image"),
+            (
+                ImageFit::Cover,
+                "Crop to frame",
+                "Fill the frame and cut off the rest",
+            ),
+        ] {
+            let selected = appearance.image_fit == fit;
+            let button = egui::Button::selectable(selected, label).frame_when_inactive(true);
+            if ui.add(button).on_hover_text(hint).clicked() {
+                appearance.image_fit = fit;
+            }
+        }
+    });
+    let mut custom_frame = appearance.image_frame_aspect.is_some();
+    if ui
+        .checkbox(&mut custom_frame, "Custom frame shape")
+        .changed()
+    {
+        appearance.image_frame_aspect = custom_frame.then_some(1.0);
+    }
+    if let Some(aspect) = &mut appearance.image_frame_aspect {
+        slider_row(ui, "Ratio", aspect, 0.25..=4.0, 2, "");
+    }
+    if appearance.image_fit == ImageFit::Cover {
+        slider_row(ui, "Crop X", &mut appearance.crop_pan[0], -1.0..=1.0, 2, "");
+        slider_row(ui, "Crop Y", &mut appearance.crop_pan[1], -1.0..=1.0, 2, "");
+        if appearance.crop_pan != [0.0, 0.0] && ui.button("Reset crop").clicked() {
+            appearance.crop_pan = [0.0, 0.0];
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,9 +224,10 @@ pub enum ImageFit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Design, DesignColor, ElementKind, ShapeKind};
+    use crate::model::Design;
 
-    fn render_expanded_controls(mut element: crate::model::Element) -> bool {
+    /// Whether merely showing the controls altered the element.
+    fn render_expanded_controls(element: crate::model::Element) -> bool {
         let context = eframe::egui::Context::default();
         let input = eframe::egui::RawInput {
             screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -256,16 +238,12 @@ mod tests {
         };
         let mut changed = false;
         let _ = context.run_ui(input, |ui| {
-            let id = ui.make_persistent_id("Appearance");
-            let mut state =
-                eframe::egui::collapsing_header::CollapsingState::load_with_default_open(
-                    ui.ctx(),
-                    id,
-                    false,
-                );
-            state.set_open(true);
-            state.store(ui.ctx());
-            changed = controls(ui, &mut element, 59.0);
+            let mut edited = element.clone();
+            outline_controls(ui, &mut edited, 59.0);
+            corner_controls(ui, &mut edited, 59.0);
+            text_controls(ui, &mut edited);
+            image_controls(ui, &mut edited);
+            changed = edited != element;
         });
         changed
     }

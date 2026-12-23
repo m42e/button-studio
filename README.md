@@ -7,13 +7,15 @@ quieter desktop layout and a print-oriented export path.
 ## Features
 
 - Round button sizes from 25 mm to 75 mm
-- Drag-to-position text, shape, and image layers
+- Zoomable canvas (25% to 1600%) with panning, millimeter rulers, and zoom to selection
+- Menu bar, tool rail, arrange bar, and an inspector that shows the selected object's properties
+- Drag-to-position text, shape, and image layers; drop image files straight onto the canvas
 - Shift-click or drag a marquee to select several objects; move, scale, rotate,
   duplicate, align, distribute, and group compositions together
 - Numeric position and size in millimeters, proportional sizing, centering, and flips
 - Snap to artwork, trim, safe-area, and object edges and centers with temporary guides
 - Align layers to the artwork page or relative to another layer
-- Proportional resizing from selection corner handles
+- Resize from corner and edge handles with the opposite side fixed, and rotate with a handle
 - Editable text, color, opacity, size, and visibility
 - Named and locked layers, plus an internal clipboard that carries embedded artwork
 - Text alignment and spacing, shape/text outlines, rounded rectangles, and image crop controls
@@ -22,7 +24,7 @@ quieter desktop layout and a print-oriented export path.
 - Solid, sunburst, confetti, grid, and cover-cropped photo backgrounds
 - Layer ordering, duplication, deletion, and visibility controls
 - Bounded undo and redo history
-- Trim-accurate preview plus a single labeled finished-edge guide on the canvas
+- Trim-accurate product preview in the corner of the canvas
 - Trim, bleed, and safe-area guides; export review with resolution checks and an A4 placement preview
 - PNG, JPEG, and WebP image import
 - SVG and PDF artwork import as a single vector layer, and SVG export with fidelity warnings
@@ -96,6 +98,12 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
+To review the interface without opening a window, render its main states to PNG files:
+
+```sh
+UI_SCREENSHOT_DIR=/tmp cargo test --lib capture_ -- --ignored
+```
+
 CI runs formatting, Clippy, and the test suite on pushes to `main` and pull requests.
 
 ## Releases
@@ -120,26 +128,38 @@ bundle script. Gitea Actions must be enabled, with runners registered for the
 
 | Action | Shortcut |
 | --- | --- |
+| Zoom in / out | `Cmd/Ctrl++` / `Cmd/Ctrl+-` |
+| Zoom at the pointer | Pinch, or `Cmd/Ctrl` + scroll |
+| Show the whole button / zoom to selection | `Cmd/Ctrl+0` / `Cmd/Ctrl+2` |
+| Move the view | Scroll, `Space` + drag, or middle-button drag |
+| Select / pan tool | `V` / `H` |
+| Text / shapes / QR code | `T` / `S` / `Q` |
+| Import image / edit backdrop | `I` / `B` |
 | Undo | `Cmd/Ctrl+Z` |
-| Redo | `Cmd+Shift+Z` or `Ctrl+Y` |
-| Save project | `Cmd/Ctrl+S` |
+| Redo | `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` |
+| Save / save as | `Cmd/Ctrl+S` / `Cmd/Ctrl+Shift+S` |
 | Open project | `Cmd/Ctrl+O` |
-| Export PNG | `Cmd/Ctrl+E` |
-| Duplicate layer | `Cmd/Ctrl+D` |
-| Copy / paste objects | `Cmd/Ctrl+C` / `Cmd/Ctrl+V` |
+| Export | `Cmd/Ctrl+E` |
+| Select all / deselect | `Cmd/Ctrl+A` / `Esc` |
+| Cut / copy / paste objects | `Cmd/Ctrl+X` / `Cmd/Ctrl+C` / `Cmd/Ctrl+V` |
 | Paste style | `Cmd/Ctrl+Shift+V` |
+| Duplicate | `Cmd/Ctrl+D` |
 | Group / ungroup | `Cmd/Ctrl+G` / `Cmd/Ctrl+Shift+G` |
-| Nudge / larger nudge | Arrow keys / `Shift` + arrow keys |
-| Text / shapes / import image | `T` / `S` / `I` |
-| Bring to front / send to back | `Cmd/Ctrl+PageUp` / `Cmd/Ctrl+PageDown` |
-| Delete layer | `Delete` or `Backspace` |
+| Bring forward / send backward | `Cmd/Ctrl+]` / `Cmd/Ctrl+[` |
+| Bring to front / send to back | Add `Shift`, or `Cmd/Ctrl+PageUp` / `Cmd/Ctrl+PageDown` |
+| Nudge 0.5 mm / 2.5 mm | Arrow keys / `Shift` + arrow keys |
+| Delete | `Delete` or `Backspace` |
+| Shortcuts and tips | `F1` |
+
+While dragging, `Shift` keeps a move straight, keeps a shape's proportions, or turns
+in 15° steps. `Alt/Option` ignores snapping or resizes from the center.
 
 Object shortcuts apply when a text field does not have keyboard focus. The object
-clipboard works inside Button Designer; text fields retain their normal system
-clipboard behavior.
+clipboard works inside Button Designer; pasting text from another application adds it
+as a text object. Text fields retain their normal system clipboard behavior.
 
-Open **Library** for built-in layouts and reusable templates, palettes, and styles.
-Open **Export & review** to choose PNG, SVG, an A4 PDF sheet, or a personalized
+Open **Templates** for built-in layouts and reusable templates, palettes, and styles.
+Open **Export** to choose PNG, SVG, an A4 PDF sheet, or a personalized
 series PDF. The review shows physical dimensions, print warnings, and sheet
 placement. For series, choose the entry range and copies, inspect personalized
 previews, and fix invalid entries or explicitly skip them with a row-number report.
@@ -175,7 +195,7 @@ shows the finished 59 mm face. A4 sheet and series PDFs use lossless 600 DPI
 for raster layers and retain supported vector artwork at its physical size.
 Print at 100% to preserve that size.
 
-Import an SVG or the first page of a PDF through Add Image or the backdrop
+Import an SVG or the first page of a PDF through **Image** or the backdrop
 picker. Install Poppler so `pdftocairo` is available for PDF import
 (`brew install poppler` on macOS). The project embeds the SVG artwork, including
 the SVG converted from a PDF. Each import is a single layer. Some source filters

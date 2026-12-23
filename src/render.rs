@@ -51,48 +51,11 @@ pub fn paint_design(
     radius: f32,
     design: &Design,
     textures: &TextureMap,
-    selected: Option<u64>,
 ) {
     paint_background(painter, center, radius, design, textures);
     for element in design.elements.iter().filter(|element| element.visible) {
         paint_element(painter, center, radius, element, textures);
     }
-
-    if let Some(element) = selected.and_then(|id| design.element(id)) {
-        let bounds = selection_bounds(painter, center, radius, element);
-        painter.rect_stroke(
-            bounds,
-            3.0,
-            Stroke::new(1.5, Color32::WHITE),
-            StrokeKind::Outside,
-        );
-        painter.rect_stroke(
-            bounds.expand(2.0),
-            4.0,
-            Stroke::new(1.0, Color32::from_black_alpha(120)),
-            StrokeKind::Outside,
-        );
-        for handle in selection_handles(bounds, painter.clip_rect()) {
-            painter.circle_filled(handle, 4.5, Color32::WHITE);
-            painter.circle_stroke(handle, 4.5, Stroke::new(1.0, Color32::from_gray(55)));
-        }
-    }
-}
-
-pub fn selection_handles(bounds: Rect, canvas_rect: Rect) -> [Pos2; 4] {
-    let handle_rect = canvas_rect.shrink(8.0);
-    [
-        bounds.left_top(),
-        bounds.right_top(),
-        bounds.left_bottom(),
-        bounds.right_bottom(),
-    ]
-    .map(|handle| {
-        Pos2::new(
-            handle.x.clamp(handle_rect.left(), handle_rect.right()),
-            handle.y.clamp(handle_rect.top(), handle_rect.bottom()),
-        )
-    })
 }
 
 pub fn paint_preview(painter: &egui::Painter, rect: Rect, design: &Design, textures: &TextureMap) {
@@ -109,7 +72,6 @@ pub fn paint_preview(painter: &egui::Painter, rect: Rect, design: &Design, textu
         design.artwork_radius(badge_radius),
         design,
         textures,
-        None,
     );
     paint_outside_circle(&painter, rect, center, badge_radius, preview_background);
     paint_badge_specular(&painter, center, badge_radius);
@@ -253,19 +215,6 @@ fn paint_badge_specular(painter: &egui::Painter, center: Pos2, radius: f32) {
     painter.add(Shape::mesh(mesh));
 }
 
-pub fn selection_bounds(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    element: &Element,
-) -> Rect {
-    let margin = match &element.kind {
-        ElementKind::Text { curvature, .. } if curvature.abs() > f32::EPSILON => 2.0,
-        _ => 5.0,
-    };
-    element_bounds(painter, center, radius, element).expand(margin)
-}
-
 pub fn element_bounds(
     _painter: &egui::Painter,
     center: Pos2,
@@ -303,46 +252,128 @@ pub fn normalized_element_bounds(element: &Element) -> Rect {
     Rect::from_min_max(bounds.min / radius, bounds.max / radius).expand(outline_pad)
 }
 
+/// Unrotated bounds in artwork-radius units, for transforms in the element's own frame.
+pub(crate) fn normalized_unrotated_bounds(element: &Element) -> Rect {
+    let radius = TEXT_MEASURE_RADIUS;
+    let bounds = unrotated_element_bounds(Pos2::ZERO, radius, element);
+    Rect::from_min_max(bounds.min / radius, bounds.max / radius)
+}
+
+/// Artwork radius at which text is measured. Bounds at any other size are scaled
+/// from this one measurement, so panning and zooming never rasterize text again.
+const TEXT_MEASURE_RADIUS: f32 = 1_000.0;
+
+/// Size of the rasterized text and the offset of the element position within it,
+/// both at [`TEXT_MEASURE_RADIUS`].
+fn text_extent(element: &Element) -> Option<(Vec2, Vec2)> {
+    use std::hash::{Hash, Hasher};
+
+    let ElementKind::Text {
+        text,
+        font_size,
+        font,
+        curvature,
+    } = &element.kind
+    else {
+        return None;
+    };
+    let appearance = &element.appearance;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    font.registration_key().hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    curvature.to_bits().hash(&mut hasher);
+    appearance.line_spacing.to_bits().hash(&mut hasher);
+    appearance.letter_spacing.to_bits().hash(&mut hasher);
+    appearance.text_alignment.hash(&mut hasher);
+    appearance.outline.is_some().hash(&mut hasher);
+    appearance.outline_width.to_bits().hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(extent) = TEXT_EXTENTS.with(|cache| cache.borrow().get(&key).copied()) {
+        return extent;
+    }
+
+    let scale = TEXT_MEASURE_RADIUS * 2.0 * *font_size;
+    let color = Rgba([255, 255, 255, 255]);
+    let composed = if curvature.abs() <= f32::EPSILON {
+        compose_straight_text(
+            text,
+            scale,
+            font,
+            color,
+            appearance.line_spacing,
+            appearance.letter_spacing,
+            appearance.text_alignment,
+        )
+    } else {
+        compose_curved_text(text, scale, font, *curvature, color)
+    };
+    let extent = composed.map(|(image, origin)| {
+        let size = vec2(image.width() as f32, image.height() as f32);
+        // Mirrors the padding added by `apply_text_outline`.
+        let pad = if appearance.outline.is_some() {
+            (appearance.outline_width * TEXT_MEASURE_RADIUS * 2.0)
+                .ceil()
+                .clamp(0.0, 255.0)
+        } else {
+            0.0
+        };
+        (size + Vec2::splat(pad * 2.0), origin + Vec2::splat(pad))
+    });
+    TEXT_EXTENTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 1_024 {
+            cache.clear();
+        }
+        cache.insert(key, extent);
+    });
+    extent
+}
+
+/// Picks the pixel size to rasterize text at. Large text is rounded up to coarse
+/// steps so a continuous zoom reuses textures, and is capped so that neither the
+/// texture nor its outline outgrows what a GPU accepts.
+fn text_raster_scale(
+    scale: f32,
+    longest_side: f32,
+    outline_width: f32,
+    device_limit: usize,
+) -> f32 {
+    const EXACT_BELOW: f32 = 160.0;
+    // More than any screen shows at once, so larger textures only cost memory.
+    const MAX_TEXTURE_SIDE: f32 = 4_096.0;
+    // Glyphs are measured at another size, so leave room for rounding.
+    const HEADROOM: f32 = 0.95;
+    const MAX_OUTLINE: f32 = 200.0;
+
+    if scale <= 0.0 {
+        return scale;
+    }
+    let stepped = if scale <= EXACT_BELOW {
+        scale
+    } else {
+        2.0_f32.powf((scale.log2() * 2.0).ceil() / 2.0).round()
+    };
+    let texture_side = MAX_TEXTURE_SIDE.min(device_limit as f32) * HEADROOM;
+    let limit =
+        (texture_side / longest_side.max(1.0)).min(MAX_OUTLINE / outline_width.max(1.0)) * scale;
+    if stepped <= limit {
+        stepped
+    } else {
+        limit.floor().max(1.0)
+    }
+}
+
 fn unrotated_element_bounds(center: Pos2, radius: f32, element: &Element) -> Rect {
     let element_center = center + vec2(element.position[0], element.position[1]) * radius;
     match &element.kind {
-        ElementKind::Text {
-            text,
-            font_size,
-            font,
-            curvature,
-        } => {
-            let scale = radius * 2.0 * *font_size;
-            let color = Rgba([255, 255, 255, 255]);
-            let composed = if curvature.abs() <= f32::EPSILON {
-                compose_straight_text(
-                    text,
-                    scale,
-                    font,
-                    color,
-                    element.appearance.line_spacing,
-                    element.appearance.letter_spacing,
-                    element.appearance.text_alignment,
-                )
-            } else {
-                compose_curved_text(text, scale, font, *curvature, color)
-            };
-            match composed.map(|(image, origin)| {
-                apply_text_outline(
-                    image,
-                    origin,
-                    element.appearance.outline,
-                    element.appearance.outline_width * radius * 2.0,
-                    255,
-                )
-            }) {
-                Some((image, origin)) => Rect::from_min_size(
-                    element_center - origin,
-                    vec2(image.width() as f32, image.height() as f32),
-                ),
-                None => Rect::from_center_size(element_center, Vec2::ZERO),
+        ElementKind::Text { .. } => match text_extent(element) {
+            Some((size, origin)) => {
+                let scale = radius / TEXT_MEASURE_RADIUS;
+                Rect::from_min_size(element_center - origin * scale, size * scale)
             }
-        }
+            None => Rect::from_center_size(element_center, Vec2::ZERO),
+        },
         ElementKind::Shape {
             shape,
             size,
@@ -381,26 +412,6 @@ fn unrotated_element_bounds(center: Pos2, radius: f32, element: &Element) -> Rec
             Rect::from_center_size(element_center, Vec2::splat(radius * 2.0 * size))
         }
     }
-}
-
-pub fn hit_test(
-    painter: &egui::Painter,
-    pointer: Pos2,
-    center: Pos2,
-    radius: f32,
-    design: &Design,
-) -> Option<u64> {
-    design
-        .elements
-        .iter()
-        .rev()
-        .filter(|element| element.visible)
-        .find(|element| {
-            element_bounds(painter, center, radius, element)
-                .expand(10.0)
-                .contains(pointer)
-        })
-        .map(|element| element.id)
 }
 
 pub fn export_png(design: &Design, path: &Path) -> Result<u32, String> {
@@ -694,11 +705,26 @@ fn paint_element(
         } => {
             let ppp = painter.ctx().pixels_per_point();
             let scale = radius * 2.0 * *font_size * ppp;
+            let outline_width = element.appearance.outline_width * radius * 2.0 * ppp;
+            let longest_side = text_extent(element).map_or(0.0, |(size, _)| {
+                size.max_elem() * radius / TEXT_MEASURE_RADIUS * ppp
+            });
+            let raster_scale = text_raster_scale(
+                scale,
+                longest_side,
+                outline_width,
+                painter.ctx().input(|input| input.max_texture_side),
+            );
+            let raster_ratio = if scale > 0.0 {
+                raster_scale / scale
+            } else {
+                1.0
+            };
             let raster_color = element_rgba(element);
             if let Some((texture_id, size, origin)) = text_texture(
                 painter.ctx(),
                 text,
-                scale,
+                raster_scale,
                 font,
                 raster_color,
                 TextRasterStyle {
@@ -707,10 +733,10 @@ fn paint_element(
                     letter_spacing: element.appearance.letter_spacing,
                     alignment: element.appearance.text_alignment,
                     outline: element.appearance.outline,
-                    outline_width: element.appearance.outline_width * radius * 2.0 * ppp,
+                    outline_width: outline_width * raster_ratio,
                     opacity: element.opacity,
                 },
-                ppp,
+                ppp * raster_ratio,
             ) {
                 let rect = Rect::from_min_size(position - origin, size);
                 paint_rotated_image(
@@ -1135,7 +1161,11 @@ struct TextTexture {
     origin: Vec2,
 }
 
+/// About 160 MB of RGBA text textures; zooming in creates large ones.
+const MAX_CACHED_TEXT_PIXELS: f32 = 40_000_000.0;
+
 thread_local! {
+    static TEXT_EXTENTS: RefCell<HashMap<u64, Option<(Vec2, Vec2)>>> = RefCell::new(HashMap::new());
     static TEXT_TEXTURES: RefCell<HashMap<u64, TextTexture>> = RefCell::new(HashMap::new());
 }
 
@@ -1331,23 +1361,28 @@ fn text_texture(
                 color_image,
                 TextureOptions::LINEAR,
             );
-            if cache.len() > 512 {
+            let cached_pixels: f32 = cache
+                .values()
+                .map(|entry| entry.size.x * entry.size.y)
+                .sum();
+            if cache.len() > 512 || cached_pixels > MAX_CACHED_TEXT_PIXELS {
                 cache.clear();
             }
             cache.insert(
                 key,
                 TextTexture {
                     handle,
-                    size: vec2(
-                        dimensions[0] as f32 / pixels_per_point,
-                        dimensions[1] as f32 / pixels_per_point,
-                    ),
-                    origin: origin / pixels_per_point,
+                    size: vec2(dimensions[0] as f32, dimensions[1] as f32),
+                    origin,
                 },
             );
         }
         let entry = cache.get(&key)?;
-        Some((entry.handle.id(), entry.size, entry.origin))
+        Some((
+            entry.handle.id(),
+            entry.size / pixels_per_point,
+            entry.origin / pixels_per_point,
+        ))
     })
 }
 
@@ -2215,6 +2250,23 @@ fn confetti_color(index: usize) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_raster_scale_stays_exact_when_small_and_bounded_when_zoomed_in() {
+        assert_eq!(text_raster_scale(48.0, 400.0, 0.0, 8_192), 48.0);
+        // Neighbouring zoom levels share a texture that is never upscaled.
+        let first = text_raster_scale(300.0, 1_000.0, 0.0, 8_192);
+        assert!(first >= 300.0);
+        assert_eq!(first, text_raster_scale(310.0, 1_033.0, 0.0, 8_192));
+        // Text 20 000 px wide is rasterized to fit a texture instead.
+        let capped = text_raster_scale(2_000.0, 20_000.0, 0.0, 8_192);
+        assert!(capped / 2_000.0 * 20_000.0 <= 4_096.0);
+        let outlined = text_raster_scale(2_000.0, 3_000.0, 900.0, 8_192);
+        assert!(outlined / 2_000.0 * 900.0 <= 200.0);
+        // A device with a smaller limit gets a smaller texture.
+        let small = text_raster_scale(2_000.0, 20_000.0, 0.0, 2_048);
+        assert!(small / 2_000.0 * 20_000.0 <= 2_048.0);
+    }
 
     #[test]
     fn rotating_an_off_center_oversized_layer_does_not_clip_it() {

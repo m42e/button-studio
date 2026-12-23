@@ -1,21 +1,27 @@
+mod canvas;
+mod chrome;
+mod inspector;
+
 use crate::{
     document::SharedDocument,
     fonts::{AvailableFont, FontCatalog, FontSlant, FontWeight},
     model::{
         BackgroundStyle, Design, DesignColor, ELEMENT_POSITION_LIMIT, Element, ElementKind,
-        History, IMAGE_WIDTH_LIMIT, ImageAsset, ShapeKind, TextFont,
+        History, ImageAsset, ShapeKind, TextFont,
     },
     production::{self, IssueSeverity, PreflightIssue, RowPreflight},
     render::{
         TextureMap, element_bounds, export_pdf_series, export_pdf_sheet, export_pixel_size,
-        export_png, hit_test, load_texture, paint_design, paint_preview, paint_trim_boundary,
-        render_project_preview_png, selection_bounds, selection_handles,
+        export_png, load_texture, paint_design, paint_preview, paint_trim_boundary,
+        render_project_preview_png,
     },
     series::SeriesData,
     svg,
     templates::{self, DesignTemplate, SavedPalette, SavedStyle},
-    theme::{ACCENT, INK, MINT, MUTED, PAPER, SURFACE, display_font, icon, icon_text},
+    theme::{ACCENT, CANVAS, HAIRLINE, INK, MINT, MUTED, SURFACE, display_font, icon, icon_text},
 };
+pub(crate) use inspector::{row as property_row, slider_row};
+
 use eframe::egui::{
     self, Align, Button, Color32, Frame, Key, Layout, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, Vec2, vec2,
@@ -29,14 +35,20 @@ use std::{
 };
 
 const SNAP_TOLERANCE_POINTS: f32 = 6.0;
+const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(8, 5);
+/// Distance kept between the finished edge and important content.
+const SAFE_MARGIN_MM: f32 = 2.0;
+const BLEED_GUIDE: Color32 = Color32::from_rgb(224, 153, 45);
+const SAFE_GUIDE: Color32 = Color32::from_rgb(72, 190, 145);
+const SNAP_GUIDE: Color32 = Color32::from_rgb(230, 40, 140);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Select,
+    Hand,
     Text,
     Shape,
     QrCode,
-    Image,
     Background,
     Series,
 }
@@ -76,25 +88,16 @@ struct ExportPreflightCache {
 #[derive(Clone, Copy)]
 enum CanvasInteraction {
     Move {
-        id: u64,
         start_pointer: egui::Pos2,
     },
     Resize {
         id: u64,
-        start_distance: f32,
-        start_size: f32,
+        handle: [f32; 2],
+        start_pointer: egui::Pos2,
     },
-    ResizeShape {
-        id: u64,
-        width: f32,
-        height: f32,
-        center: egui::Pos2,
-        rotation: f32,
-    },
-    ResizeSelection {
-        id: u64,
+    Rotate {
         pivot: egui::Pos2,
-        start_distance: f32,
+        start_angle: f32,
     },
 }
 
@@ -108,24 +111,14 @@ enum ElementAlignment {
     Bottom,
 }
 
-impl CanvasInteraction {
-    fn id(self) -> u64 {
-        match self {
-            Self::Move { id, .. }
-            | Self::Resize { id, .. }
-            | Self::ResizeShape { id, .. }
-            | Self::ResizeSelection { id, .. } => id,
-        }
-    }
-}
-
 impl Tool {
+    #[cfg(test)]
     const ALL: [Self; 7] = [
         Self::Select,
+        Self::Hand,
         Self::Text,
         Self::Shape,
         Self::QrCode,
-        Self::Image,
         Self::Background,
         Self::Series,
     ];
@@ -133,22 +126,33 @@ impl Tool {
     fn label(self) -> &'static str {
         match self {
             Self::Select => "Select",
+            Self::Hand => "Pan",
             Self::Text => "Text",
             Self::Shape => "Shapes",
             Self::QrCode => "QR code",
-            Self::Image => "Images",
             Self::Background => "Backdrop",
             Self::Series => "Series",
+        }
+    }
+
+    /// Heading of the tool's floating options.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Text => "Add text",
+            Self::Shape => "Add a shape",
+            Self::QrCode => "Add a QR code",
+            Self::Series => "Personalized series",
+            _ => self.label(),
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
             Self::Select => "mouse-pointer-2",
+            Self::Hand => "hand",
             Self::Text => "type",
             Self::Shape => "shapes",
             Self::QrCode => "qr-code",
-            Self::Image => "image-plus",
             Self::Background => "palette",
             Self::Series => "table-2",
         }
@@ -178,6 +182,23 @@ pub struct ButtonStudio {
     status: String,
     status_is_error: bool,
     show_guides: bool,
+    show_rulers: bool,
+    show_preview: bool,
+    view: canvas::CanvasView,
+    view_request: Option<canvas::ViewRequest>,
+    /// The pointer currently moves the view instead of objects.
+    panning: bool,
+    /// Pointer position on the canvas, from the button's center.
+    pointer_mm: Option<[f32; 2]>,
+    /// Move the keyboard to the selected object's content field.
+    focus_content: bool,
+    /// When the current run of small property edits was last extended.
+    edit_burst: Option<f64>,
+    frame_time: f64,
+    /// The design as last opened or saved, to tell whether it was edited.
+    saved_design: Design,
+    /// Text put on the system clipboard along with copied objects.
+    clipboard_text: String,
     canvas_interaction: Option<CanvasInteraction>,
     resize_snapshot: Vec<Element>,
     move_snapshot: Vec<Element>,
@@ -234,6 +255,7 @@ impl ButtonStudio {
             .unwrap_or_else(|_| (Design::default(), 0));
         let selected = design.elements.last().map(|element| element.id);
         Self {
+            saved_design: design.clone(),
             design,
             document,
             document_revision,
@@ -256,6 +278,16 @@ impl ButtonStudio {
             status: format!("Ready · {font_count} fonts available"),
             status_is_error: false,
             show_guides: true,
+            show_rulers: true,
+            show_preview: true,
+            view: canvas::CanvasView::default(),
+            view_request: None,
+            panning: false,
+            pointer_mm: None,
+            focus_content: false,
+            edit_burst: None,
+            frame_time: 0.0,
+            clipboard_text: String::new(),
             canvas_interaction: None,
             resize_snapshot: Vec::new(),
             move_snapshot: Vec::new(),
@@ -309,13 +341,9 @@ impl ButtonStudio {
         self.document_revision = revision;
         self.selected = self
             .selected
-            .filter(|id| self.design.element(*id).is_some())
-            .or_else(|| self.design.elements.last().map(|element| element.id));
+            .filter(|id| self.design.element(*id).is_some());
         self.selected_ids
             .retain(|id| self.design.element(*id).is_some());
-        if self.selected_ids.is_empty() {
-            self.selected_ids = self.selected.into_iter().collect();
-        }
         self.reload_textures(context);
         self.set_status("Design updated through MCP", false);
     }
@@ -329,1060 +357,15 @@ impl ButtonStudio {
         }
     }
 
-    fn top_bar(&mut self, root: &mut Ui) {
-        let context = root.ctx().clone();
-        egui::Panel::top("top_bar")
-            .default_size(76.0)
-            .min_size(76.0)
-            .max_size(76.0)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(INK).inner_margin(16.0))
-            .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("BUTTON")
-                                .font(display_font(20.0))
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new("DESIGNER")
-                                .size(10.0)
-                                .strong()
-                                .color(Color32::from_gray(164)),
-                        );
-                    });
-                    ui.add_space(26.0);
-                    ui.label(
-                        RichText::new("SIZE")
-                            .size(10.0)
-                            .strong()
-                            .color(Color32::from_gray(164)),
-                    );
-                    let previous_size = self.design.diameter_mm;
-                    egui::ComboBox::from_id_salt("button_size")
-                        .selected_text(format!("{} mm round", self.design.diameter_mm))
-                        .show_ui(ui, |ui| {
-                            for size in [25, 32, 38, 50, 59, 75] {
-                                ui.selectable_value(
-                                    &mut self.design.diameter_mm,
-                                    size,
-                                    format!("{size} mm round"),
-                                );
-                            }
-                        });
-                    if previous_size != self.design.diameter_mm {
-                        let mut previous = self.design.clone();
-                        previous.diameter_mm = previous_size;
-                        self.history.record(previous);
-                        self.set_status("Product size updated", false);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icon_text("download", "Export & review"))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(ACCENT)
-                                .min_size(vec2(150.0, 40.0)),
-                            )
-                            .on_hover_text("Check production warnings and export options")
-                            .clicked()
-                        {
-                            self.open_export_review();
-                        }
-                        if ui.button(icon_text("library", "Library")).clicked() {
-                            self.library_open = true;
-                        }
-                        if ui.button(icon_text("circle-help", "Help")).clicked() {
-                            self.help_open = true;
-                        }
-                        if ui
-                            .add(Button::new(icon_text("save", "Save")).min_size(vec2(88.0, 40.0)))
-                            .on_hover_text("Save project")
-                            .clicked()
-                        {
-                            self.save_project();
-                        }
-                        if ui
-                            .add(
-                                Button::new(icon_text("save", "Save As"))
-                                    .min_size(vec2(100.0, 40.0)),
-                            )
-                            .on_hover_text("Save project to a new file")
-                            .clicked()
-                        {
-                            self.save_project_as();
-                        }
-                        if top_icon_button(ui, "folder-open", "Open project", true).clicked() {
-                            self.open_project(&context);
-                        }
-                        ui.separator();
-                        if top_icon_button(
-                            ui,
-                            "trash-2",
-                            "Clear canvas",
-                            !self.design.elements.is_empty(),
-                        )
-                        .clicked()
-                        {
-                            self.confirm_clear = true;
-                        }
-                        if top_icon_button(ui, "redo-2", "Redo", self.history.can_redo()).clicked()
-                        {
-                            self.redo();
-                        }
-                        if top_icon_button(ui, "undo-2", "Undo", self.history.can_undo()).clicked()
-                        {
-                            self.undo();
-                        }
-                    });
-                });
-            });
-    }
-
-    fn tool_panel(&mut self, root: &mut Ui) {
-        let context = root.ctx().clone();
-        egui::Panel::left("tool_panel")
-            .default_size(306.0)
-            .min_size(306.0)
-            .max_size(306.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(SURFACE).inner_margin(18.0))
-            .show(root, |ui| {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("TOOLS").size(10.0).strong().color(MUTED));
-                        ui.horizontal_wrapped(|ui| {
-                            for tool in Tool::ALL {
-                                let selected = self.tool == tool;
-                                let fill = if selected {
-                                    ACCENT
-                                } else {
-                                    Color32::from_rgb(239, 238, 233)
-                                };
-                                let foreground = if selected { Color32::WHITE } else { INK };
-                                if ui
-                                    .add(
-                                        Button::new(
-                                            RichText::new(icon_text(tool.icon(), tool.label()))
-                                                .color(foreground),
-                                        )
-                                        .fill(fill)
-                                        .min_size(vec2(124.0, 42.0)),
-                                    )
-                                    .on_hover_text(tool.label())
-                                    .clicked()
-                                {
-                                    self.tool = tool;
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        ui.heading(self.tool.label());
-                        ui.add_space(6.0);
-
-                        match self.tool {
-                            Tool::Select => self.selection_controls(ui),
-                            Tool::Text => self.text_controls(ui),
-                            Tool::Shape => self.shape_controls(ui),
-                            Tool::QrCode => self.qr_code_controls(ui),
-                            Tool::Image => self.image_controls(ui, &context),
-                            Tool::Background => self.background_controls(ui, &context),
-                            Tool::Series => self.series_controls(ui),
-                        }
-                    });
-            });
-    }
-
-    fn right_panel(&mut self, root: &mut Ui) {
-        egui::Panel::right("preview_panel")
-            .default_size(294.0)
-            .min_size(294.0)
-            .max_size(294.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(SURFACE).inner_margin(18.0))
-            .show(root, |ui| {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("PRODUCT PREVIEW")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(MUTED),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("FRONT").size(10.0).strong().color(MINT));
-                            });
-                        });
-                        ui.add_space(8.0);
-                        let width = ui.available_width();
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(width, width * 0.96), Sense::hover());
-                        paint_preview(ui.painter(), rect, &self.design, &self.textures);
-
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{} mm", self.design.diameter_mm))
-                                    .font(display_font(18.0)),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("300 DPI").size(11.0).strong().color(MINT));
-                            });
-                        });
-                        let pixels = export_pixel_size(&self.design);
-                        ui.label(
-                            RichText::new(format!(
-                                "{:.1} mm artwork · {pixels} × {pixels} px export",
-                                self.design.artwork_diameter_mm()
-                            ))
-                            .color(MUTED),
-                        );
-                        ui.checkbox(
-                            &mut self.show_guides,
-                            format!("Show finished edge ({} mm)", self.design.diameter_mm),
-                        )
-                        .on_hover_text(
-                            "The product preview shows the artwork inside this dashed circle. Artwork outside it wraps around the button.",
-                        );
-
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        self.layer_panel(ui);
-
-                        ui.add_space(14.0);
-                        let status_color = if self.status_is_error { ACCENT } else { MINT };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(icon(if self.status_is_error {
-                                    "circle-alert"
-                                } else {
-                                    "circle-check"
-                                }))
-                                .color(status_color),
-                            );
-                            ui.label(RichText::new(&self.status).size(12.0).color(status_color));
-                        });
-                    });
-            });
-    }
-
-    fn canvas(&mut self, root: &mut Ui) {
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(PAPER).inner_margin(18.0))
-            .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("FRONT ARTWORK")
-                            .size(10.0)
-                            .strong()
-                            .color(MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("BLEED · TRIM · SAFE").size(9.0).color(MUTED));
-                        let selected_name = self
-                            .selected
-                            .and_then(|id| self.design.element(id))
-                            .map(|element| element.name())
-                            .unwrap_or_else(|| "No selection".to_owned());
-                        ui.label(
-                            RichText::new(truncate(&selected_name, 30))
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
-
-                let available = ui.available_size();
-                let side = available.x.min(available.y).max(280.0);
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 9.0, Color32::from_rgb(226, 225, 219));
-                    for x in (12..side as i32).step_by(22) {
-                        for y in (12..side as i32).step_by(22) {
-                            painter.circle_filled(
-                                rect.left_top() + vec2(x as f32, y as f32),
-                                1.2,
-                                Color32::from_black_alpha(20),
-                            );
-                        }
-                    }
-
-                    let center = rect.center();
-                    let radius = side * 0.405;
-                    painter.circle_filled(center, radius + 4.0, Color32::from_black_alpha(28));
-                    paint_design(
-                        &painter,
-                        center,
-                        radius,
-                        &self.design,
-                        &self.textures,
-                        self.selected.filter(|_| self.selected_ids.len() <= 1),
-                    );
-                    if self.selected_ids.len() > 1 {
-                        let combined = self
-                            .selected_ids
-                            .iter()
-                            .filter_map(|id| self.design.element(*id))
-                            .map(|element| selection_bounds(&painter, center, radius, element))
-                            .reduce(|a, b| a.union(b));
-                        if let Some(bounds) = combined {
-                            painter.rect_stroke(
-                                bounds,
-                                0.0,
-                                Stroke::new(1.5, ACCENT),
-                                StrokeKind::Outside,
-                            );
-                            for handle in selection_handles(bounds, rect) {
-                                painter.circle_filled(handle, 4.5, Color32::WHITE);
-                                painter.circle_stroke(handle, 4.5, Stroke::new(1.0, ACCENT));
-                            }
-                        }
-                    }
-                    if self.show_guides {
-                        painter.circle_stroke(
-                            center,
-                            radius,
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(224, 153, 45, 120)),
-                        );
-                        paint_trim_boundary(&painter, center, radius, &self.design);
-                        let safe_radius = ((self.design.diameter_mm as f32 / 2.0 - 2.0).max(0.0))
-                            / (self.design.artwork_diameter_mm() / 2.0)
-                            * radius;
-                        painter.circle_stroke(
-                            center,
-                            safe_radius,
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(54, 148, 113, 150)),
-                        );
-                    }
-                    painter.rect_stroke(
-                        rect,
-                        9.0,
-                        Stroke::new(1.0, Color32::from_black_alpha(18)),
-                        StrokeKind::Inside,
-                    );
-
-                    if response.clicked()
-                        && let Some(pointer) = response.interact_pointer_pos()
-                    {
-                        let hit = hit_test(&painter, pointer, center, radius, &self.design);
-                        self.select_hit(hit, ui.input(|input| input.modifiers.shift));
-                        if self.selected.is_some() {
-                            self.tool = Tool::Select;
-                        }
-                    }
-
-                    if response.drag_started()
-                        && let Some(pointer) = response.interact_pointer_pos()
-                    {
-                        let resize = if self.selected_ids.len() > 1 {
-                            let snapshot =
-                                crate::editor::resize_snapshot(&self.design, &self.selected_ids);
-                            crate::editor::composition_bounds(&snapshot).and_then(|bounds| {
-                                let screen = egui::Rect::from_min_max(
-                                    center + bounds.min.to_vec2() * radius,
-                                    center + bounds.max.to_vec2() * radius,
-                                )
-                                .expand(5.0);
-                                resize_handle_at(pointer, screen, rect).and_then(|_| {
-                                    let id = self.selected?;
-                                    let pivot = center + bounds.center().to_vec2() * radius;
-                                    self.resize_snapshot = snapshot;
-                                    Some(CanvasInteraction::ResizeSelection {
-                                        id,
-                                        pivot,
-                                        start_distance: pointer.distance(pivot).max(1.0),
-                                    })
-                                })
-                            })
-                        } else {
-                            self.selected.and_then(|id| {
-                                let element = self.design.element(id)?;
-                                if element.locked || !element.visible {
-                                    return None;
-                                }
-                                let bounds = selection_bounds(&painter, center, radius, element);
-                                resize_handle_at(pointer, bounds, rect).map(|_| {
-                                    if let ElementKind::Shape {
-                                        shape,
-                                        size,
-                                        width,
-                                        height,
-                                    } = &element.kind
-                                    {
-                                        let (width, height) =
-                                            shape_layer_dimensions(*shape, *size, *width, *height);
-                                        CanvasInteraction::ResizeShape {
-                                            id,
-                                            width,
-                                            height,
-                                            center: center
-                                                + vec2(element.position[0], element.position[1])
-                                                    * radius,
-                                            rotation: element.rotation,
-                                        }
-                                    } else {
-                                        CanvasInteraction::Resize {
-                                            id,
-                                            start_distance: pointer
-                                                .distance(
-                                                    center
-                                                        + vec2(
-                                                            element.position[0],
-                                                            element.position[1],
-                                                        ) * radius,
-                                                )
-                                                .max(1.0),
-                                            start_size: element_size(&element.kind),
-                                        }
-                                    }
-                                })
-                            })
-                        };
-                        let interaction = resize.or_else(|| {
-                            hit_test(&painter, pointer, center, radius, &self.design).map(|id| {
-                                CanvasInteraction::Move {
-                                    id,
-                                    start_pointer: ui
-                                        .input(|input| input.pointer.press_origin())
-                                        .unwrap_or(pointer),
-                                }
-                            })
-                        });
-                        if interaction.is_none() {
-                            self.marquee_start = Some(pointer);
-                        }
-
-                        if let Some(interaction) = interaction {
-                            self.selected = Some(interaction.id());
-                            if !self.selected_ids.contains(&interaction.id()) {
-                                self.selected_ids =
-                                    crate::editor::selection_ids(&self.design, &[interaction.id()]);
-                            }
-                            if matches!(interaction, CanvasInteraction::Move { .. }) {
-                                self.move_snapshot = crate::editor::resize_snapshot(
-                                    &self.design,
-                                    &self.selected_ids,
-                                );
-                            }
-                            self.canvas_interaction = Some(interaction);
-                            self.tool = Tool::Select;
-                            self.history.record(self.design.clone());
-                        }
-                    }
-
-                    if response.dragged() {
-                        if self.canvas_interaction.is_none()
-                            && let (Some(start), Some(pointer)) =
-                                (self.marquee_start, response.interact_pointer_pos())
-                        {
-                            let marquee = egui::Rect::from_two_pos(start, pointer);
-                            painter.rect_stroke(
-                                marquee,
-                                0.0,
-                                Stroke::new(1.0, ACCENT),
-                                StrokeKind::Outside,
-                            );
-                        }
-                        match self.canvas_interaction {
-                            Some(CanvasInteraction::ResizeSelection {
-                                pivot,
-                                start_distance,
-                                ..
-                            }) => {
-                                if let Some(pointer) = response.interact_pointer_pos() {
-                                    crate::editor::resize_from_snapshot(
-                                        &mut self.design,
-                                        &self.resize_snapshot,
-                                        pointer.distance(pivot) / start_distance,
-                                    );
-                                }
-                            }
-                            Some(CanvasInteraction::Move { id, start_pointer }) => {
-                                if let Some(pointer) = response.interact_pointer_pos() {
-                                    let delta = (pointer - start_pointer) / radius;
-                                    let ids = if self.selected_ids.contains(&id) {
-                                        self.selected_ids.clone()
-                                    } else {
-                                        vec![id]
-                                    };
-                                    crate::editor::move_selection_from_snapshot(
-                                        &mut self.design,
-                                        &self.move_snapshot,
-                                        [delta.x, delta.y],
-                                    );
-                                    let snapping_active = self.snapping_enabled
-                                        && !ui.input(|input| input.modifiers.alt);
-                                    if snapping_active {
-                                        let bounds = self
-                                            .selected_ids
-                                            .iter()
-                                            .filter(|sid| ids.contains(sid))
-                                            .filter_map(|sid| self.design.element(*sid))
-                                            .map(|e| selection_bounds(&painter, center, radius, e))
-                                            .reduce(|a, b| a.union(b));
-                                        if let Some(bounds) = bounds {
-                                            let nx = [
-                                                (bounds.left() - center.x) / radius,
-                                                (bounds.center().x - center.x) / radius,
-                                                (bounds.right() - center.x) / radius,
-                                            ];
-                                            let ny = [
-                                                (bounds.top() - center.y) / radius,
-                                                (bounds.center().y - center.y) / radius,
-                                                (bounds.bottom() - center.y) / radius,
-                                            ];
-                                            let trim = self.design.trim_ratio();
-                                            let safe = (self.design.diameter_mm as f32 - 4.0)
-                                                .max(0.0)
-                                                / self.design.artwork_diameter_mm();
-                                            let mut xs =
-                                                vec![-1.0, 0.0, 1.0, -trim, 0.0, trim, -safe, safe];
-                                            let mut ys = xs.clone();
-                                            for other in
-                                                self.design.elements.iter().filter(|other| {
-                                                    other.visible && !ids.contains(&other.id)
-                                                })
-                                            {
-                                                let b = selection_bounds(
-                                                    &painter, center, radius, other,
-                                                );
-                                                xs.extend([
-                                                    (b.left() - center.x) / radius,
-                                                    (b.center().x - center.x) / radius,
-                                                    (b.right() - center.x) / radius,
-                                                ]);
-                                                ys.extend([
-                                                    (b.top() - center.y) / radius,
-                                                    (b.center().y - center.y) / radius,
-                                                    (b.bottom() - center.y) / radius,
-                                                ]);
-                                            }
-                                            let sx = crate::editor::snap_bounds_axis(
-                                                nx[0],
-                                                nx[1],
-                                                nx[2],
-                                                &xs,
-                                                SNAP_TOLERANCE_POINTS / radius,
-                                            );
-                                            let sy = crate::editor::snap_bounds_axis(
-                                                ny[0],
-                                                ny[1],
-                                                ny[2],
-                                                &ys,
-                                                SNAP_TOLERANCE_POINTS / radius,
-                                            );
-                                            let correction = [
-                                                sx.map_or(0.0, |(d, _)| d),
-                                                sy.map_or(0.0, |(d, _)| d),
-                                            ];
-                                            crate::editor::move_selection(
-                                                &mut self.design,
-                                                &ids,
-                                                correction,
-                                            );
-                                            if let Some((_, guide)) = sx {
-                                                let x = center.x + guide * radius;
-                                                painter.line_segment(
-                                                    [
-                                                        egui::pos2(x, rect.top()),
-                                                        egui::pos2(x, rect.bottom()),
-                                                    ],
-                                                    Stroke::new(1.0, ACCENT),
-                                                );
-                                            }
-                                            if let Some((_, guide)) = sy {
-                                                let y = center.y + guide * radius;
-                                                painter.line_segment(
-                                                    [
-                                                        egui::pos2(rect.left(), y),
-                                                        egui::pos2(rect.right(), y),
-                                                    ],
-                                                    Stroke::new(1.0, ACCENT),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Some(CanvasInteraction::Resize {
-                                id,
-                                start_distance,
-                                start_size,
-                            }) => {
-                                if let Some(pointer) = response.interact_pointer_pos()
-                                    && let Some(element) = self.design.element(id)
-                                {
-                                    let element_center = center
-                                        + vec2(element.position[0], element.position[1]) * radius;
-                                    let scale = pointer.distance(element_center) / start_distance;
-                                    if let Some(element) = self.design.element_mut(id) {
-                                        set_element_size(&mut element.kind, start_size * scale);
-                                    }
-                                }
-                            }
-                            Some(CanvasInteraction::ResizeShape {
-                                id,
-                                width,
-                                height,
-                                center: element_center,
-                                rotation,
-                            }) => {
-                                if let Some(pointer) = response.interact_pointer_pos() {
-                                    let delta = pointer - element_center;
-                                    let angle = -rotation.to_radians();
-                                    let local = vec2(
-                                        delta.x * angle.cos() - delta.y * angle.sin(),
-                                        delta.x * angle.sin() + delta.y * angle.cos(),
-                                    );
-                                    let mut next_width = (local.x.abs() / radius).clamp(0.02, 2.0);
-                                    let mut next_height = (local.y.abs() / radius).clamp(0.02, 2.0);
-                                    if ui.input(|input| input.modifiers.shift) {
-                                        let width_scale = next_width / width;
-                                        let height_scale = next_height / height;
-                                        if (width_scale - 1.0).abs() >= (height_scale - 1.0).abs() {
-                                            next_height =
-                                                (next_width / width * height).clamp(0.02, 2.0);
-                                        } else {
-                                            next_width =
-                                                (next_height / height * width).clamp(0.02, 2.0);
-                                        }
-                                    }
-                                    if let Some(element) = self.design.element_mut(id)
-                                        && let ElementKind::Shape { width, height, .. } =
-                                            &mut element.kind
-                                    {
-                                        *width = Some(next_width);
-                                        *height = Some(next_height);
-                                    }
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-
-                    if response.drag_stopped()
-                        && let (Some(start), Some(pointer)) =
-                            (self.marquee_start.take(), response.interact_pointer_pos())
-                    {
-                        let marquee = egui::Rect::from_two_pos(start, pointer);
-                        self.selected_ids = self
-                            .design
-                            .elements
-                            .iter()
-                            .filter(|element| {
-                                element.visible
-                                    && !element.locked
-                                    && selection_bounds(&painter, center, radius, element)
-                                        .intersects(marquee)
-                            })
-                            .map(|element| element.id)
-                            .collect();
-                        self.selected_ids =
-                            crate::editor::selection_ids(&self.design, &self.selected_ids);
-                        self.selected = self.selected_ids.last().copied();
-                        self.tool = Tool::Select;
-                    }
-
-                    if !ui.input(|input| input.pointer.primary_down()) {
-                        self.canvas_interaction = None;
-                        self.resize_snapshot.clear();
-                        self.move_snapshot.clear();
-                    }
-                    let resize_cursor = response.hover_pos().and_then(|pointer| {
-                        if self.selected_ids.len() > 1 {
-                            let snapshot =
-                                crate::editor::resize_snapshot(&self.design, &self.selected_ids);
-                            let bounds = crate::editor::composition_bounds(&snapshot)?;
-                            let screen = egui::Rect::from_min_max(
-                                center + bounds.min.to_vec2() * radius,
-                                center + bounds.max.to_vec2() * radius,
-                            )
-                            .expand(5.0);
-                            return resize_handle_at(pointer, screen, rect).map(|index| {
-                                if index == 0 || index == 3 {
-                                    egui::CursorIcon::ResizeNwSe
-                                } else {
-                                    egui::CursorIcon::ResizeNeSw
-                                }
-                            });
-                        }
-                        let element = self.selected.and_then(|id| self.design.element(id))?;
-                        if element.locked {
-                            return None;
-                        }
-                        resize_handle_at(
-                            pointer,
-                            selection_bounds(&painter, center, radius, element),
-                            rect,
-                        )
-                        .map(|index| {
-                            if index == 0 || index == 3 {
-                                egui::CursorIcon::ResizeNwSe
-                            } else {
-                                egui::CursorIcon::ResizeNeSw
-                            }
-                        })
-                    });
-                    if let Some(cursor) = resize_cursor {
-                        response.on_hover_cursor(cursor);
-                    } else {
-                        response.on_hover_cursor(egui::CursorIcon::Grab);
-                    }
-                });
-            });
-    }
-
-    fn selection_controls(&mut self, ui: &mut Ui) {
-        let Some(id) = self.selected else {
-            ui.label(RichText::new("No layer selected").color(MUTED));
-            return;
-        };
-        let Some(name) = self.design.element(id).map(|element| element.name()) else {
-            self.selected = None;
-            return;
-        };
-        let current_font = self
-            .design
-            .element(id)
-            .and_then(|element| match &element.kind {
-                ElementKind::Text { font, .. } => Some(font.clone()),
-                _ => None,
-            });
-
-        ui.label(RichText::new(truncate(&name, 32)).font(display_font(15.0)));
-        ui.add_space(4.0);
-        let previous = self.design.clone();
-        let mut changed = false;
-        let mut open_font_browser = false;
-
-        let artwork_mm = self.design.artwork_diameter_mm();
-        if let Some(element) = self.design.element_mut(id) {
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                let mut label = element
-                    .name_override
-                    .clone()
-                    .unwrap_or_else(|| element.name());
-                if ui.text_edit_singleline(&mut label).changed() {
-                    element.name_override = if label.trim().is_empty() {
-                        None
-                    } else {
-                        Some(label)
-                    };
-                    changed = true;
-                }
-            });
-            changed |= ui.checkbox(&mut element.locked, "Lock layer").changed();
-            if element.locked {
-                ui.label(
-                    RichText::new("Locked layers cannot be transformed or edited.").color(MUTED),
-                );
-                if changed {
-                    self.history.record(previous);
-                }
-                return;
-            }
-            match &mut element.kind {
-                ElementKind::Text {
-                    text,
-                    font,
-                    curvature,
-                    ..
-                } => {
-                    ui.label(section_label("CONTENT"));
-                    changed |= ui.text_edit_multiline(text).changed();
-                    ui.add_space(6.0);
-                    ui.label(section_label("LAYOUT"));
-                    changed |= text_arc_controls(ui, curvature);
-                    ui.add_space(6.0);
-                    open_font_browser = font_picker_button(ui, font, &self.font_catalog.available);
-                }
-                ElementKind::Shape { .. } => {}
-                ElementKind::Image {
-                    bleed_to_square, ..
-                } => {
-                    changed |= ui
-                        .checkbox(bleed_to_square, "Bleed edges to square")
-                        .changed();
-                }
-                ElementKind::QrCode {
-                    content,
-                    size: _,
-                    background,
-                    transparent_background,
-                } => {
-                    ui.label(section_label("CONTENT"));
-                    changed |= ui.text_edit_multiline(content).changed();
-                    changed |= ui
-                        .checkbox(transparent_background, "Transparent background")
-                        .changed();
-                    if !*transparent_background {
-                        ui.label(section_label("QR BACKGROUND"));
-                        changed |= crate::color::edit_design_color(ui, background);
-                    }
-                }
-            }
-
-            ui.label(section_label("PHYSICAL SIZE"));
-            let (mut width_mm, mut height_mm) = {
-                let (w, h) = crate::editor::element_dimensions_ratio(element);
-                (w * artwork_mm, h * artwork_mm)
-            };
-            let before_size = (width_mm, height_mm);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut width_mm)
-                        .range(0.5..=artwork_mm * 3.0)
-                        .speed(0.1)
-                        .suffix(" mm"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut height_mm)
-                        .range(0.5..=artwork_mm * 3.0)
-                        .speed(0.1)
-                        .suffix(" mm"),
-                );
-            });
-            ui.checkbox(&mut self.keep_proportions, "Keep proportions while editing");
-            if (width_mm, height_mm) != before_size {
-                crate::editor::set_element_dimensions(
-                    element,
-                    width_mm / artwork_mm,
-                    height_mm / artwork_mm,
-                    self.keep_proportions,
-                );
-                changed = true;
-            }
-
-            ui.add_space(6.0);
-            ui.label(section_label("POSITION"));
-            ui.checkbox(&mut self.snapping_enabled, "Snap while dragging")
-                .on_hover_text(
-                    "Hold Option (Alt on Windows/Linux) while moving to bypass magnetic alignment.",
-                );
-            ui.horizontal(|ui| {
-                ui.label("X mm");
-                let mut x_mm = (element.position[0] + 1.0) * artwork_mm * 0.5;
-                if ui
-                    .add(egui::DragValue::new(&mut x_mm).speed(0.1).suffix(" mm"))
-                    .changed()
-                {
-                    element.position[0] = (x_mm * 2.0 / artwork_mm - 1.0).clamp(-1.0, 1.0);
-                    changed = true;
-                }
-                ui.label("Y mm");
-                let mut y_mm = (element.position[1] + 1.0) * artwork_mm * 0.5;
-                if ui
-                    .add(egui::DragValue::new(&mut y_mm).speed(0.1).suffix(" mm"))
-                    .changed()
-                {
-                    element.position[1] = (y_mm * 2.0 / artwork_mm - 1.0).clamp(-1.0, 1.0);
-                    changed = true;
-                }
-            });
-            ui.add_space(6.0);
-            ui.label(section_label("ROTATION"));
-            changed |= ui
-                .add(egui::Slider::new(&mut element.rotation, -180.0..=180.0).suffix("°"))
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut element.rotation)
-                        .range(-180.0..=180.0)
-                        .speed(0.25)
-                        .suffix("°"),
-                )
-                .changed();
-            {
-                ui.horizontal(|ui| {
-                    let can_flip = matches!(
-                        element.kind,
-                        ElementKind::Image { .. } | ElementKind::Shape { .. }
-                    );
-                    if can_flip && ui.button("Flip H").clicked() {
-                        element.flip_x = !element.flip_x;
-                        changed = true;
-                    }
-                    if can_flip && ui.button("Flip V").clicked() {
-                        element.flip_y = !element.flip_y;
-                        changed = true;
-                    }
-                    if ui.button("Center").clicked() && !element.locked {
-                        element.position = [0.0, 0.0];
-                        changed = true;
-                    }
-                });
-            }
-
-            if !matches!(element.kind, ElementKind::Image { .. }) {
-                ui.add_space(6.0);
-                ui.label(section_label("COLOR"));
-                changed |= crate::color::edit_design_color(ui, &mut element.color);
-            }
-
-            let mut opacity = element.opacity as f32 / 2.55;
-            if ui
-                .add(egui::Slider::new(&mut opacity, 10.0..=100.0).text("Opacity"))
-                .changed()
-            {
-                element.opacity = (opacity * 2.55).round() as u8;
-                changed = true;
-            }
-            changed |= ui.checkbox(&mut element.visible, "Visible").changed();
-            changed |= crate::appearance::controls(ui, element, artwork_mm);
-        }
-
-        if self.align_reference == Some(id)
-            || self
-                .align_reference
-                .is_some_and(|reference| self.design.element(reference).is_none())
-        {
-            self.align_reference = None;
-        }
-
-        ui.add_space(6.0);
-        ui.label(section_label("ALIGN"));
-        let reference_label = self
-            .align_reference
-            .and_then(|reference| self.design.element(reference))
-            .map(|element| truncate(&element.name(), 24))
-            .unwrap_or_else(|| "Artwork page".to_owned());
-        egui::ComboBox::from_id_salt("alignment_reference")
-            .selected_text(reference_label)
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.align_reference, None, "Artwork page");
-                for element in self
-                    .design
-                    .elements
-                    .iter()
-                    .filter(|element| element.id != id)
-                {
-                    ui.selectable_value(
-                        &mut self.align_reference,
-                        Some(element.id),
-                        truncate(&element.name(), 24),
-                    );
-                }
-            });
-
-        let mut alignment = None;
-        ui.horizontal_wrapped(|ui| {
-            for (value, icon_name, tooltip) in [
-                (ElementAlignment::Left, "align-start-vertical", "Align left"),
-                (
-                    ElementAlignment::HorizontalCenter,
-                    "align-center-vertical",
-                    "Align horizontal centers",
-                ),
-                (ElementAlignment::Right, "align-end-vertical", "Align right"),
-                (ElementAlignment::Top, "align-start-horizontal", "Align top"),
-                (
-                    ElementAlignment::VerticalCenter,
-                    "align-center-horizontal",
-                    "Align vertical centers",
-                ),
-                (
-                    ElementAlignment::Bottom,
-                    "align-end-horizontal",
-                    "Align bottom",
-                ),
-            ] {
-                if icon_button(ui, icon_name, tooltip, true).clicked() {
-                    alignment = Some(value);
-                }
-            }
-        });
-
-        if let Some(alignment) = alignment {
-            let painter = ui.painter().clone();
-            let aligned = if self.selected_ids.len() > 1 {
-                align_selection(
-                    &mut self.design,
-                    &painter,
-                    &self.selected_ids,
-                    self.align_reference,
-                    alignment,
-                )
-            } else {
-                align_element(
-                    &mut self.design,
-                    &painter,
-                    id,
-                    self.align_reference,
-                    alignment,
-                )
-            };
-            if aligned {
-                changed = true;
-                self.set_status("Layer aligned", false);
-            }
-        }
-
-        if open_font_browser {
-            self.font_browser_target = Some(id);
-            self.font_browser_open = true;
-            self.focus_font_search = true;
-            self.font_search.clear();
-            let initial_font = current_font
-                .as_ref()
-                .and_then(|current| {
-                    self.font_catalog
-                        .available
-                        .iter()
-                        .find(|candidate| candidate.spec == *current)
-                        .or_else(|| {
-                            self.font_catalog.available.iter().find(|candidate| {
-                                candidate.spec.family.eq_ignore_ascii_case(&current.family)
-                            })
-                        })
-                })
-                .or_else(|| self.font_catalog.available.first());
-            if let Some(font) = initial_font {
-                self.font_browser_family = font.spec.family.clone();
-                self.font_browser_weight = font.weight;
-                self.font_browser_slant = font.slant;
-            }
-        }
-
-        if changed {
-            self.history.record(previous);
-        }
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button(icon_text("copy", "Duplicate")).clicked() {
-                self.duplicate_selected();
-            }
-            if icon_button(ui, "trash-2", "Delete layer", true).clicked() {
-                self.delete_selected();
-            }
-        });
-    }
-
     fn text_controls(&mut self, ui: &mut Ui) {
-        ui.label(section_label("CONTENT"));
-        ui.text_edit_singleline(&mut self.draft_text);
+        ui.label(RichText::new("Click on the button to place it, or use Add text.").color(MUTED));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.draft_text)
+                .margin(FIELD_MARGIN)
+                .desired_width(f32::INFINITY),
+        );
         ui.add_space(8.0);
-        ui.label(section_label("LAYOUT"));
         text_arc_controls(ui, &mut self.draft_text_curvature);
-        ui.add_space(8.0);
         if ui
             .add_enabled(
                 !self.draft_text.trim().is_empty(),
@@ -1392,43 +375,42 @@ impl ButtonStudio {
             .clicked()
         {
             let text = self.draft_text.clone();
-            self.add_text_layer(&text);
+            self.add_text_layer(&text, None);
         }
 
         ui.add_space(12.0);
-        ui.label(section_label("ADD A QUICK PHRASE"));
-        ui.label(
-            RichText::new("Each phrase creates a new text layer.")
-                .size(11.0)
-                .color(MUTED),
-        );
-        for preset in ["HELLO", "TEAM 2026", "I MADE THIS"] {
-            if ui.button(icon_text("plus", preset)).clicked() {
-                self.draft_text = preset.to_owned();
-                self.add_text_layer(preset);
+        ui.label(section_label("QUICK PHRASES"));
+        ui.horizontal_wrapped(|ui| {
+            for preset in ["HELLO", "TEAM 2026", "I MADE THIS"] {
+                if ui.button(preset).clicked() {
+                    self.add_text_layer(preset, None);
+                }
             }
-        }
+        });
     }
 
-    fn add_text_layer(&mut self, text: &str) {
+    fn add_text_layer(&mut self, text: &str, position: Option<[f32; 2]>) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         self.history.record(self.design.clone());
         let id = self.design.add_text(text.to_owned());
-        if let Some(element) = self.design.element_mut(id)
-            && let ElementKind::Text { curvature, .. } = &mut element.kind
-        {
-            *curvature = self.draft_text_curvature;
+        if let Some(element) = self.design.element_mut(id) {
+            if let Some(position) = position {
+                element.position = position;
+            }
+            if let ElementKind::Text { curvature, .. } = &mut element.kind {
+                *curvature = self.draft_text_curvature;
+            }
         }
-        self.selected = Some(id);
+        self.select_only(id);
+        self.focus_content = true;
         self.tool = Tool::Select;
-        self.set_status("Text layer added", false);
+        self.set_status("Text added · type to change it", false);
     }
 
     fn shape_controls(&mut self, ui: &mut Ui) {
-        ui.label(section_label("SHAPE LIBRARY"));
         egui::Grid::new("shape_grid")
             .num_columns(2)
             .spacing(vec2(8.0, 8.0))
@@ -1436,16 +418,12 @@ impl ButtonStudio {
                 for (index, shape) in ShapeKind::ALL.into_iter().enumerate() {
                     if ui
                         .add_sized(
-                            [124.0, 42.0],
+                            [113.0, 38.0],
                             Button::new(icon_text(shape_icon(shape), shape.label())),
                         )
                         .clicked()
                     {
-                        self.history.record(self.design.clone());
-                        let id = self.design.add_shape(shape);
-                        self.selected = Some(id);
-                        self.tool = Tool::Select;
-                        self.set_status("Shape layer added", false);
+                        self.add_shape_layer(shape);
                     }
                     if index % 2 == 1 {
                         ui.end_row();
@@ -1454,9 +432,22 @@ impl ButtonStudio {
             });
     }
 
+    fn add_shape_layer(&mut self, shape: ShapeKind) {
+        self.history.record(self.design.clone());
+        let id = self.design.add_shape(shape);
+        self.select_only(id);
+        self.tool = Tool::Select;
+        self.set_status(format!("{} added", shape.label()), false);
+    }
+
     fn qr_code_controls(&mut self, ui: &mut Ui) {
-        ui.label(section_label("DESTINATION OR CONTENT"));
-        ui.text_edit_multiline(&mut self.draft_qr);
+        ui.label(RichText::new("Link or text to open when scanned").color(MUTED));
+        ui.add(
+            egui::TextEdit::multiline(&mut self.draft_qr)
+                .margin(FIELD_MARGIN)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY),
+        );
         if ui
             .add_enabled(
                 !self.draft_qr.trim().is_empty(),
@@ -1467,7 +458,7 @@ impl ButtonStudio {
         {
             self.history.record(self.design.clone());
             let id = self.design.add_qr_code(self.draft_qr.trim().to_owned());
-            self.selected = Some(id);
+            self.select_only(id);
             self.tool = Tool::Select;
             self.set_status("QR code added", false);
         }
@@ -1548,410 +539,180 @@ impl ButtonStudio {
         }
     }
 
-    fn image_controls(&mut self, ui: &mut Ui, context: &egui::Context) {
-        ui.label(section_label("ARTWORK"));
-        if ui
-            .add_sized(
-                [ui.available_width(), 48.0],
-                Button::new(
-                    RichText::new(icon_text("upload", "Import image")).color(Color32::WHITE),
-                )
-                .fill(INK),
-            )
-            .clicked()
-        {
-            self.import_image(context);
-        }
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for format in ["PNG", "JPEG", "WEBP", "SVG", "PDF"] {
-                ui.label(
-                    RichText::new(format)
-                        .size(10.0)
-                        .strong()
-                        .color(MUTED)
-                        .background_color(Color32::from_rgb(239, 238, 233)),
-                );
-            }
-        });
-        ui.label(
-            RichText::new("SVG and PDF import as artwork layers.")
-                .size(10.0)
-                .color(MUTED),
-        )
-        .on_hover_text(crate::svg_import::IMPORT_NOTICE);
-    }
-
-    fn background_controls(&mut self, ui: &mut Ui, context: &egui::Context) {
-        ui.label(section_label("PHOTO"));
-        let photo_name = self.design.background_image.as_ref().map(|image| {
-            self.design
-                .assets
-                .get(&image.asset_id)
-                .and_then(|asset| asset.source_path.as_deref())
-                .and_then(|path| path.file_name())
-                .and_then(|name| name.to_str())
-                .unwrap_or("Backdrop image")
-                .to_owned()
-        });
-        if let Some(photo_name) = photo_name {
-            ui.label(RichText::new(truncate(&photo_name, 30)).strong());
-            ui.horizontal(|ui| {
-                if ui.button(icon_text("image-up", "Replace")).clicked() {
-                    self.import_background_image(context);
-                }
-                if icon_button(ui, "trash-2", "Remove backdrop photo", true).clicked() {
-                    let previous = self.design.clone();
-                    self.design.background_image = None;
-                    self.history.record(previous);
-                    self.set_status("Backdrop photo removed", false);
-                }
-            });
-        } else if ui
-            .add_sized(
-                [ui.available_width(), 46.0],
-                Button::new(
-                    RichText::new(icon_text("image-up", "Choose photo")).color(Color32::WHITE),
-                )
-                .fill(INK),
-            )
-            .clicked()
-        {
-            self.import_background_image(context);
-        }
-
-        ui.add_space(12.0);
-        let previous = self.design.clone();
-        let mut changed = false;
-
-        ui.label(section_label("STYLE"));
-        egui::Grid::new("background_styles")
-            .num_columns(2)
-            .spacing(vec2(8.0, 8.0))
-            .show(ui, |ui| {
-                for (index, style) in BackgroundStyle::ALL.into_iter().enumerate() {
-                    let selected = self.design.background_style == style;
-                    let foreground = if selected { Color32::WHITE } else { INK };
-                    let button = Button::new(RichText::new(style.label()).color(foreground)).fill(
-                        if selected {
-                            INK
-                        } else {
-                            Color32::from_rgb(239, 238, 233)
-                        },
-                    );
-                    if ui.add_sized([124.0, 38.0], button).clicked() {
-                        self.design.background_style = style;
-                        changed = true;
-                    }
-                    if index % 2 == 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-
-        ui.add_space(12.0);
-        ui.label(section_label("COLOR"));
-        changed |= crate::color::edit_design_color(ui, &mut self.design.background);
-        let background_swatches = self
-            .saved_palette
-            .as_ref()
-            .map(|palette| palette.colors.clone())
-            .unwrap_or_else(|| palette().to_vec());
-        ui.horizontal_wrapped(|ui| {
-            for swatch in background_swatches {
-                let (rect, response) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                ui.painter()
-                    .circle_filled(rect.center(), 14.0, Color32::from(swatch));
-                ui.painter().circle_stroke(
-                    rect.center(),
-                    14.0,
-                    Stroke::new(1.0, Color32::from_black_alpha(42)),
-                );
-                if response.clicked() {
-                    self.design.background = swatch;
-                    changed = true;
-                }
-            }
-        });
-
-        if changed {
-            self.history.record(previous);
-        }
-    }
-
-    fn layer_panel(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("LAYERS").size(10.0).strong().color(MUTED));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(self.design.elements.len().to_string())
-                        .size(11.0)
-                        .color(MUTED),
-                );
-            });
-        });
-        ui.add_space(5.0);
-        ui.label(RichText::new("Shift-click or drag on canvas to select several. Open Help for keyboard shortcuts.").size(10.0).color(MUTED));
-
-        let rows = self
-            .design
-            .elements
-            .iter()
-            .rev()
-            .map(|element| (element.id, element.name(), element.visible))
-            .collect::<Vec<_>>();
-        ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-            for (id, name, visible) in rows {
-                ui.horizontal(|ui| {
-                    let drag = ui.add(egui::Label::new("⠿").sense(Sense::drag()).selectable(false));
-                    if drag.drag_started() {
-                        self.layer_drag_source = Some(id);
-                    }
-                    if icon_button(
-                        ui,
-                        if visible { "eye" } else { "eye-off" },
-                        if visible { "Hide layer" } else { "Show layer" },
-                        true,
-                    )
-                    .clicked()
-                    {
-                        let previous = self.design.clone();
-                        if let Some(element) = self.design.element_mut(id) {
-                            element.visible = !element.visible;
-                        }
-                        self.history.record(previous);
-                    }
-                    let label =
-                        ui.selectable_label(self.selected_ids.contains(&id), truncate(&name, 22));
-                    if let Some(source) = self.layer_drag_source
-                        && label.rect.contains(ui.input(|input| {
-                            input.pointer.interact_pos().unwrap_or(label.rect.center())
-                        }))
-                        && ui.input(|input| input.pointer.any_released())
-                    {
-                        let previous = self.design.clone();
-                        if self.design.reorder_layer(source, id) {
-                            self.history.record(previous);
-                        }
-                        self.layer_drag_source = None;
-                    }
-                    if label.clicked() {
-                        self.select_hit(Some(id), ui.input(|input| input.modifiers.shift));
-                        self.tool = Tool::Select;
-                    }
-                });
-            }
-        });
-        if ui.input(|input| input.pointer.any_released()) {
-            self.layer_drag_source = None;
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            let enabled = self.selected.is_some();
-            if ui
-                .add_enabled(self.selected_ids.len() >= 2, Button::new("Group"))
-                .clicked()
-            {
-                self.toggle_group(false);
-            }
-            if ui
-                .add_enabled(self.selected_ids.len() >= 2, Button::new("Ungroup"))
-                .clicked()
-            {
-                self.toggle_group(true);
-            }
-            if ui.add_enabled(enabled, Button::new("Scale −")).clicked() {
-                self.bulk_transform(false, false);
-            }
-            if ui.add_enabled(enabled, Button::new("Scale +")).clicked() {
-                self.bulk_transform(false, true);
-            }
-            if ui.add_enabled(enabled, Button::new("Rotate −")).clicked() {
-                self.bulk_transform(true, false);
-            }
-            if ui.add_enabled(enabled, Button::new("Rotate +")).clicked() {
-                self.bulk_transform(true, true);
-            }
-            if ui
-                .add_enabled(self.selected_ids.len() >= 3, Button::new("Space H"))
-                .clicked()
-                && self.selected_ids.len() >= 3
-            {
-                let previous = self.design.clone();
-                if crate::editor::distribute_centers(&mut self.design, &self.selected_ids, true) {
-                    self.history.record(previous);
-                }
-            }
-            if ui
-                .add_enabled(self.selected_ids.len() >= 3, Button::new("Space V"))
-                .clicked()
-                && self.selected_ids.len() >= 3
-            {
-                let previous = self.design.clone();
-                if crate::editor::distribute_centers(&mut self.design, &self.selected_ids, false) {
-                    self.history.record(previous);
-                }
-            }
-            if icon_button(ui, "arrow-up", "Bring forward", enabled).clicked() {
-                self.move_selected(true);
-            }
-            if icon_button(ui, "arrow-down", "Send backward", enabled).clicked() {
-                self.move_selected(false);
-            }
-            if icon_button(ui, "copy", "Duplicate layer", enabled).clicked() {
-                self.duplicate_selected();
-            }
-            if ui.add_enabled(enabled, Button::new("Copy")).clicked() {
-                self.copy_selected();
-            }
-            if ui
-                .add_enabled(!self.clipboard.is_empty(), Button::new("Paste"))
-                .clicked()
-            {
-                self.paste_clipboard(ui.ctx());
-            }
-            if ui
-                .add_enabled(
-                    enabled && !self.clipboard.is_empty(),
-                    Button::new("Paste style"),
-                )
-                .clicked()
-            {
-                self.paste_style();
-            }
-            if icon_button(ui, "trash-2", "Delete layer", enabled).clicked() {
-                self.delete_selected();
-            }
-        });
-    }
-
     fn handle_shortcuts(&mut self, context: &egui::Context) {
-        let accepts_global_keys = !context.egui_wants_keyboard_input();
-        let (tool_text, tool_shape, tool_image) = context.input(|input| {
-            (
-                accepts_global_keys
-                    && !input.modifiers.command
-                    && !input.modifiers.shift
-                    && input.key_pressed(Key::T),
-                accepts_global_keys
-                    && !input.modifiers.command
-                    && !input.modifiers.shift
-                    && input.key_pressed(Key::S),
-                accepts_global_keys
-                    && !input.modifiers.command
-                    && !input.modifiers.shift
-                    && input.key_pressed(Key::I),
-            )
+        // Save, open, and the view stay available while typing.
+        let global = context.input(|input| {
+            let modifiers = input.modifiers;
+            let command = |key| modifiers.command && input.key_pressed(key);
+            [
+                command(Key::S) && !modifiers.shift,
+                command(Key::S) && modifiers.shift,
+                command(Key::O),
+                command(Key::Plus) || command(Key::Equals),
+                command(Key::Minus),
+                command(Key::Num0),
+                command(Key::Num2),
+                input.key_pressed(Key::F1),
+            ]
         });
-        if tool_text {
-            self.tool = Tool::Text;
-        }
-        if tool_shape {
-            self.tool = Tool::Shape;
-        }
-        if tool_image {
-            self.import_image(context);
-        }
-        let (
-            undo,
-            redo,
+        let [
             save,
+            save_as,
             open,
-            export,
-            duplicate,
-            delete,
-            copy,
-            paste,
-            paste_style,
-            group,
-            ungroup,
-            front,
-            back,
-            nudge,
-        ) = context.input(|input| {
-            let command = input.modifiers.command;
-            let shift = input.modifiers.shift;
-            let nudge_step = if shift { 0.05 } else { 0.01 };
-            let nudge = if accepts_global_keys && !command {
-                Some([
-                    (input.key_pressed(Key::ArrowRight) as i8
-                        - input.key_pressed(Key::ArrowLeft) as i8) as f32
-                        * nudge_step,
-                    (input.key_pressed(Key::ArrowDown) as i8
-                        - input.key_pressed(Key::ArrowUp) as i8) as f32
-                        * nudge_step,
-                ])
-                .filter(|delta| delta[0] != 0.0 || delta[1] != 0.0)
-            } else {
-                None
-            };
-            (
-                accepts_global_keys && command && !shift && input.key_pressed(Key::Z),
-                accepts_global_keys
-                    && command
-                    && (input.key_pressed(Key::Y) || (shift && input.key_pressed(Key::Z))),
-                command && input.key_pressed(Key::S),
-                command && input.key_pressed(Key::O),
-                accepts_global_keys && command && input.key_pressed(Key::E),
-                accepts_global_keys && command && input.key_pressed(Key::D),
-                accepts_global_keys
-                    && (input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace)),
-                accepts_global_keys && command && !shift && input.key_pressed(Key::C),
-                accepts_global_keys && command && !shift && input.key_pressed(Key::V),
-                accepts_global_keys && command && shift && input.key_pressed(Key::V),
-                accepts_global_keys && command && !shift && input.key_pressed(Key::G),
-                accepts_global_keys && command && shift && input.key_pressed(Key::G),
-                accepts_global_keys && command && input.key_pressed(Key::PageUp),
-                accepts_global_keys && command && input.key_pressed(Key::PageDown),
-                nudge,
-            )
-        });
-
-        if undo {
-            self.undo();
-        } else if redo {
-            self.redo();
-        }
+            zoom_in,
+            zoom_out,
+            fit,
+            zoom_selection,
+            help,
+        ] = global;
         if save {
             self.save_project();
+        }
+        if save_as {
+            self.save_project_as();
         }
         if open {
             self.open_project(context);
         }
-        if export {
-            self.open_export_review();
+        for (pressed, request) in [
+            (zoom_in, canvas::ViewRequest::ZoomIn),
+            (zoom_out, canvas::ViewRequest::ZoomOut),
+            (fit, canvas::ViewRequest::Fit),
+            (zoom_selection, canvas::ViewRequest::Selection),
+        ] {
+            if pressed {
+                self.view_request = Some(request);
+            }
         }
-        if duplicate {
-            self.duplicate_selected();
+        if help {
+            self.help_open = !self.help_open;
         }
-        if delete {
+
+        if context.egui_wants_keyboard_input() {
+            return;
+        }
+        self.handle_clipboard_events(context);
+
+        let modifiers = context.input(|input| input.modifiers);
+        let pressed = |key| context.input(|input| input.key_pressed(key));
+        if modifiers.command {
+            if pressed(Key::Z) {
+                if modifiers.shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            } else if pressed(Key::Y) {
+                self.redo();
+            }
+            if pressed(Key::E) {
+                self.open_export_review();
+            }
+            if pressed(Key::D) {
+                self.duplicate_selected();
+            }
+            if pressed(Key::A) {
+                self.select_all();
+            }
+            if pressed(Key::G) {
+                self.toggle_group(modifiers.shift);
+            }
+            // Shift turns the brackets into braces on some keyboard layouts.
+            let forward = pressed(Key::CloseBracket) || pressed(Key::CloseCurlyBracket);
+            let backward = pressed(Key::OpenBracket) || pressed(Key::OpenCurlyBracket);
+            if pressed(Key::PageUp) || (forward && modifiers.shift) {
+                self.move_selected_to_edge(true);
+            } else if forward {
+                self.move_selected(true);
+            }
+            if pressed(Key::PageDown) || (backward && modifiers.shift) {
+                self.move_selected_to_edge(false);
+            } else if backward {
+                self.move_selected(false);
+            }
+            return;
+        }
+
+        if !modifiers.shift && !modifiers.alt {
+            for (key, tool) in [
+                (Key::V, Tool::Select),
+                (Key::H, Tool::Hand),
+                (Key::T, Tool::Text),
+                (Key::S, Tool::Shape),
+                (Key::Q, Tool::QrCode),
+            ] {
+                if pressed(key) {
+                    self.tool = tool;
+                }
+            }
+            if pressed(Key::B) {
+                self.edit_backdrop();
+            }
+            if pressed(Key::I) {
+                self.import_image(context);
+            }
+        }
+        // An open menu takes Escape for itself.
+        if pressed(Key::Escape) && !egui::Popup::is_any_open(context) {
+            self.escape();
+        }
+        if pressed(Key::Delete) || pressed(Key::Backspace) {
             self.delete_selected();
         }
-        if copy {
-            self.copy_selected();
-        }
-        if paste {
-            self.paste_clipboard(context);
-        }
-        if paste_style {
-            self.paste_style();
-        }
-        if group {
-            self.toggle_group(false);
-        }
-        if ungroup {
-            self.toggle_group(true);
-        }
-        if front {
-            self.move_selected_to_edge(true);
-        }
-        if back {
-            self.move_selected_to_edge(false);
-        }
-        if let Some(delta) = nudge {
+
+        let step_mm = if modifiers.shift { 2.5 } else { 0.5 };
+        let step = step_mm * 2.0 / self.design.artwork_diameter_mm();
+        let axis = |positive, negative| {
+            (i8::from(pressed(positive)) - i8::from(pressed(negative))) as f32 * step
+        };
+        let nudge = [
+            axis(Key::ArrowRight, Key::ArrowLeft),
+            axis(Key::ArrowDown, Key::ArrowUp),
+        ];
+        if nudge != [0.0, 0.0] && !self.selected_ids.is_empty() {
             let previous = self.design.clone();
-            crate::editor::move_selection(&mut self.design, &self.selected_ids, delta);
-            self.history.record(previous);
+            crate::editor::move_selection(&mut self.design, &self.selected_ids, nudge);
+            if self.design != previous {
+                self.record_edit(previous);
+            }
+        }
+    }
+
+    /// Platforms deliver copy, cut, and paste as their own events, not as key presses.
+    fn handle_clipboard_events(&mut self, context: &egui::Context) {
+        let (events, shift) = context.input(|input| (input.events.clone(), input.modifiers.shift));
+        for event in events {
+            match event {
+                egui::Event::Copy => self.copy_to_clipboard(context),
+                egui::Event::Cut => {
+                    self.copy_to_clipboard(context);
+                    self.delete_selected();
+                }
+                egui::Event::Paste(_) if shift => self.paste_style(),
+                egui::Event::Paste(text) => self.paste_text(context, &text),
+                _ => {}
+            }
+        }
+    }
+
+    /// Steps back out: closes a dialog, cancels a drag, closes the tool, or deselects.
+    fn escape(&mut self) {
+        let dialogs = [
+            &mut self.confirm_clear,
+            &mut self.help_open,
+            &mut self.font_browser_open,
+            &mut self.export_review_open,
+            &mut self.library_open,
+        ];
+        if let Some(open) = dialogs.into_iter().find(|open| **open) {
+            *open = false;
+        } else if self.canvas_interaction.take().is_some() {
+            self.history.undo(&mut self.design);
+            self.set_status("Cancelled", false);
+        } else if self.tool != Tool::Select {
+            self.tool = Tool::Select;
+        } else {
+            self.select_none();
         }
     }
 
@@ -1962,9 +723,12 @@ impl ButtonStudio {
         else {
             return;
         };
+        self.import_image_path(context, &path);
+    }
 
+    fn import_image_path(&mut self, context: &egui::Context, path: &std::path::Path) {
         let previous = self.design.clone();
-        let (asset_id, aspect_ratio) = match self.design.import_asset_path(&path) {
+        let (asset_id, aspect_ratio) = match self.design.import_asset_path(path) {
             Ok(asset) => asset,
             Err(error) => {
                 self.set_status(format!("Could not import image: {error}"), true);
@@ -1980,13 +744,37 @@ impl ButtonStudio {
                 let id = self.design.add_image(asset_id.clone(), aspect_ratio);
                 self.history.record(previous);
                 self.textures.insert(asset_id, texture);
-                self.selected = Some(id);
+                self.select_only(id);
                 self.tool = Tool::Select;
-                self.set_status("Image layer added", false);
+                self.set_status("Image added", false);
             }
             Err(error) => {
                 self.design = previous;
                 self.set_status(error, true);
+            }
+        }
+    }
+
+    /// Adds files dropped on the window, or opens a dropped project.
+    fn import_dropped_files(&mut self, context: &egui::Context) {
+        let paths = context.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        });
+        for path in paths {
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if extension == "buttonstudio" {
+                self.open_project_path(context, path);
+            } else {
+                self.import_image_path(context, &path);
             }
         }
     }
@@ -2021,6 +809,10 @@ impl ButtonStudio {
         };
         self.design
             .set_background_image(asset_id.clone(), aspect_ratio);
+        if self.design.background_style == BackgroundStyle::None {
+            // "None" hides everything behind the objects, including photos.
+            self.design.background_style = BackgroundStyle::Solid;
+        }
         self.history.record(previous);
         self.textures.insert(asset_id, texture);
         self.set_status("Backdrop photo added", false);
@@ -2097,6 +889,7 @@ impl ButtonStudio {
         match crate::storage::write_file(&path, &json) {
             Ok(()) => {
                 self.project_path = Some(path);
+                self.saved_design = self.design.clone();
                 self.set_status("Project saved", false);
             }
             Err(error) => self.set_status(format!("Could not save project: {error}"), true),
@@ -2144,8 +937,10 @@ impl ButtonStudio {
     fn apply_pending_updates(&mut self, context: &egui::Context) {
         if let Some((design, path)) = self.pending_project.take() {
             self.design = design;
+            self.saved_design = self.design.clone();
             self.project_path = Some(path);
             self.selected = self.design.elements.last().map(|element| element.id);
+            self.view = canvas::CanvasView::default();
             self.history.clear();
             self.reload_textures(context);
             self.set_status("Project opened", false);
@@ -2238,6 +1033,38 @@ impl ButtonStudio {
         });
     }
 
+    fn show_font_browser(&mut self, id: u64) {
+        let current = self
+            .design
+            .element(id)
+            .and_then(|element| match &element.kind {
+                ElementKind::Text { font, .. } => Some(font.clone()),
+                _ => None,
+            });
+        self.font_browser_target = Some(id);
+        self.font_browser_open = true;
+        self.focus_font_search = true;
+        self.font_search.clear();
+        let available = &self.font_catalog.available;
+        let initial = current
+            .and_then(|current| {
+                available
+                    .iter()
+                    .find(|candidate| candidate.spec == current)
+                    .or_else(|| {
+                        available.iter().find(|candidate| {
+                            candidate.spec.family.eq_ignore_ascii_case(&current.family)
+                        })
+                    })
+            })
+            .or_else(|| available.first());
+        if let Some(font) = initial {
+            self.font_browser_family = font.spec.family.clone();
+            self.font_browser_weight = font.weight;
+            self.font_browser_slant = font.slant;
+        }
+    }
+
     fn font_browser(&mut self, context: &egui::Context) {
         if !self.font_browser_open {
             return;
@@ -2270,7 +1097,7 @@ impl ButtonStudio {
         let mut selected_slant = self.font_browser_slant;
         let previous_selection = (selected_family.clone(), selected_weight, selected_slant);
 
-        egui::Window::new("Installed fonts")
+        centered_window(context, "Installed fonts")
             .id(egui::Id::new("installed-font-browser"))
             .open(&mut open)
             .collapsible(false)
@@ -2559,7 +1386,7 @@ impl ButtonStudio {
         let mut run_export = false;
         let mut close_window = false;
 
-        egui::Window::new("Review production export")
+        centered_window(context, "Review production export")
             .id(egui::Id::new("production-export-review"))
             .open(&mut open)
             .collapsible(false)
@@ -2865,60 +1692,104 @@ impl ButtonStudio {
         let mut action = None;
         let mut template_name = self.library_template_name.clone();
         let builtin = templates::builtin_templates();
-        egui::Window::new("Templates and styles")
+        centered_window(context, "Templates and styles")
             .id(egui::Id::new("design-library"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(560.0, 500.0))
+            .default_size(vec2(580.0, 520.0))
             .max_height((context.content_rect().height() - 48.0).max(300.0))
             .vscroll(true)
             .show(context, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Start from a layout, or save reusable designs, colors, and object styles.",
-                    )
-                    .color(MUTED),
-                );
-                ui.label(
-                    RichText::new("BUILT-IN LAYOUTS")
-                        .size(10.0)
-                        .strong()
-                        .color(MUTED),
-                );
-                for (index, template) in builtin.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                ui.label(section_label("START FROM A LAYOUT"));
+                ui.horizontal_top(|ui| {
+                    for (index, template) in builtin.iter().enumerate() {
                         ui.vertical(|ui| {
-                            ui.label(&template.name);
+                            ui.set_width(130.0);
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(130.0), Sense::click());
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("Use {}", template.name),
+                                )
+                            });
+                            paint_preview(
+                                ui.painter(),
+                                rect,
+                                &template.design,
+                                &TextureMap::default(),
+                            );
+                            if response.hovered() {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    7.0,
+                                    Stroke::new(2.0, ACCENT),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            if response
+                                .on_hover_text("Replace the current design (you can undo this)")
+                                .clicked()
+                            {
+                                action = Some(LibraryAction::ApplyBuiltin(index));
+                            }
+                            ui.label(RichText::new(&template.name).strong());
                             ui.label(RichText::new(&template.description).size(11.0).color(MUTED));
                         });
-                        if ui.button("Use layout").clicked() {
-                            action = Some(LibraryAction::ApplyBuiltin(index));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(section_label("SAVE AND REUSE YOUR OWN"));
+                egui::Grid::new("library-files")
+                    .num_columns(4)
+                    .spacing(vec2(12.0, 8.0))
+                    .show(ui, |ui| {
+                        let has_selection = self.selected.is_some();
+                        for (name, hint, save, load, can_save) in [
+                            (
+                                "Template",
+                                "The whole design",
+                                LibraryAction::SaveTemplate,
+                                LibraryAction::LoadTemplate,
+                                true,
+                            ),
+                            (
+                                "Palette",
+                                "The colors of this design, as swatches",
+                                LibraryAction::SavePalette,
+                                LibraryAction::LoadPalette,
+                                true,
+                            ),
+                            (
+                                "Style",
+                                "Color, font, and outline of the selected object",
+                                LibraryAction::SaveStyle,
+                                LibraryAction::LoadStyle,
+                                has_selection,
+                            ),
+                        ] {
+                            ui.label(RichText::new(name).strong());
+                            ui.label(RichText::new(hint).color(MUTED));
+                            if ui.add_enabled(can_save, Button::new("Save…")).clicked() {
+                                action = Some(save);
+                            }
+                            let enabled = name != "Style" || has_selection;
+                            if ui.add_enabled(enabled, Button::new("Open…")).clicked() {
+                                action = Some(load);
+                            }
+                            ui.end_row();
                         }
                     });
-                }
-                ui.separator();
-                ui.label("Template name");
-                ui.text_edit_singleline(&mut template_name);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save current as template…").clicked() {
-                        action = Some(LibraryAction::SaveTemplate);
-                    }
-                    if ui.button("Load template…").clicked() {
-                        action = Some(LibraryAction::LoadTemplate);
-                    }
-                    if ui.button("Save palette…").clicked() {
-                        action = Some(LibraryAction::SavePalette);
-                    }
-                    if ui.button("Load palette…").clicked() {
-                        action = Some(LibraryAction::LoadPalette);
-                    }
-                    if ui.button("Save selected style…").clicked() {
-                        action = Some(LibraryAction::SaveStyle);
-                    }
-                    if ui.button("Load/apply style…").clicked() {
-                        action = Some(LibraryAction::LoadStyle);
-                    }
+                ui.horizontal(|ui| {
+                    ui.label("Name for the template");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut template_name)
+                            .margin(FIELD_MARGIN)
+                            .desired_width(240.0),
+                    );
                 });
                 if let Some(palette) = &self.saved_palette {
                     ui.label(
@@ -2938,6 +1809,7 @@ impl ButtonStudio {
                 LibraryAction::ApplyBuiltin(index) => {
                     if let Some(template) = builtin.get(index) {
                         self.queue_design_update(context, template.design.clone());
+                        self.library_open = false;
                     }
                 }
                 LibraryAction::SaveTemplate => {
@@ -3070,62 +1942,103 @@ impl ButtonStudio {
             return;
         }
         let mut open = self.help_open;
-        egui::Window::new("Keyboard shortcuts")
+        centered_window(context, "Shortcuts and tips")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(560.0)
             .show(context, |ui| {
-                ui.set_min_width(520.0);
-                egui::Grid::new("shortcut-grid")
-                    .num_columns(2)
-                    .spacing(vec2(16.0, 7.0))
-                    .show(ui, |ui| {
-                        ui.label(section_label("SHORTCUT"));
-                        ui.label(section_label("ACTION"));
-                        ui.end_row();
-                        for (shortcut, action) in [
-                            ("T", "Choose Text tool"),
-                            ("S", "Choose Shapes tool"),
-                            ("I", "Import image"),
-                            ("Cmd/Ctrl+S", "Save project"),
-                            ("Cmd/Ctrl+O", "Open project"),
-                            ("Cmd/Ctrl+E", "Export and review"),
-                            ("Cmd/Ctrl+D", "Duplicate selection"),
-                            ("Cmd/Ctrl+C", "Copy objects"),
-                            ("Cmd/Ctrl+V", "Paste objects"),
-                            ("Cmd/Ctrl+Shift+V", "Paste style"),
-                            ("Cmd/Ctrl+G", "Group selection"),
-                            ("Cmd/Ctrl+Shift+G", "Ungroup selection"),
+                let command = |key: &str| keys(true, false, key);
+                let shifted = |key: &str| keys(true, true, key);
+                let left = [
+                    (
+                        "VIEW",
+                        vec![
+                            (format!("{}  {}", command("+"), command("−")), "Zoom in, zoom out"),
+                            (command("scroll"), "Zoom at the pointer, or pinch"),
+                            (command("0"), "Show the whole button"),
+                            (command("2"), "Zoom to the selection"),
+                            ("Scroll".into(), "Move the view"),
+                            ("Space + drag".into(), "Move the view"),
+                        ],
+                    ),
+                    (
+                        "TOOLS",
+                        vec![
+                            ("V  H".into(), "Select, pan"),
+                            ("T  S  Q".into(), "Text, shapes, QR code"),
+                            ("I  B".into(), "Add image, edit backdrop"),
+                            ("Esc".into(), "Cancel, or deselect"),
+                        ],
+                    ),
+                    (
+                        "WHILE DRAGGING",
+                        vec![
+                            ("Shift".into(), "Straight move, fixed proportions, 15° turns"),
+                            ("Alt/Option".into(), "No snapping, resize from the center"),
+                        ],
+                    ),
+                ];
+                let right = [
+                    (
+                        "EDIT",
+                        vec![
+                            (format!("{}  {}", command("Z"), shifted("Z")), "Undo, redo"),
                             (
-                                "Cmd/Ctrl+PageUp / PageDown",
-                                "Bring to front / send to back",
+                                format!("{}  {}  {}", command("X"), command("C"), command("V")),
+                                "Cut, copy, paste",
                             ),
-                            ("Arrow keys", "Nudge selection"),
-                            ("Shift + arrows", "Larger nudge"),
-                            ("Delete / Backspace", "Delete selection"),
-                            ("Cmd/Ctrl+Z", "Undo"),
-                            ("Cmd+Shift+Z / Ctrl+Y", "Redo"),
-                        ] {
-                            Frame::new()
-                                .fill(Color32::from_rgb(239, 238, 233))
-                                .inner_margin(egui::Margin::symmetric(6, 3))
-                                .corner_radius(4.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(shortcut).monospace().strong().color(INK),
-                                    );
-                                });
-                            ui.label(action);
-                            ui.end_row();
-                        }
-                    });
+                            (shifted("V"), "Paste style"),
+                            (command("D"), "Duplicate"),
+                            ("Del".into(), "Delete"),
+                            (command("A"), "Select all"),
+                            ("Double-click".into(), "Edit text"),
+                        ],
+                    ),
+                    (
+                        "ARRANGE",
+                        vec![
+                            ("Arrows".into(), "Move by 0.5 mm, with Shift 2.5 mm"),
+                            (format!("{}  {}", command("G"), shifted("G")), "Group, ungroup"),
+                            (format!("{}  {}", command("]"), command("[")), "Forward, backward"),
+                            (format!("{}  {}", shifted("]"), shifted("[")), "To front, to back"),
+                        ],
+                    ),
+                    (
+                        "FILE",
+                        vec![
+                            (format!("{}  {}", command("O"), command("S")), "Open, save"),
+                            (shifted("S"), "Save as"),
+                            (command("E"), "Export"),
+                        ],
+                    ),
+                ];
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 28.0;
+                    for (index, column) in [left, right].into_iter().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.set_width(390.0);
+                            for (title, shortcuts) in column {
+                                ui.add_space(4.0);
+                                ui.label(section_label(title));
+                                egui::Grid::new(("shortcuts", index, title))
+                                    .num_columns(2)
+                                    .min_col_width(118.0)
+                                    .spacing(vec2(12.0, 4.0))
+                                    .show(ui, |ui| {
+                                        for (shortcut, action) in shortcuts {
+                                            ui.label(RichText::new(shortcut).strong());
+                                            ui.label(action);
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
                 ui.label(
-                    RichText::new(
-                        "Canvas shortcuts pause while a text field or keyboard editor has focus. Save and Open remain available.",
-                    )
-                    .size(11.0)
-                    .color(MUTED),
+                    RichText::new("Drop image files or a .buttonstudio project anywhere on the window to add or open them.")
+                        .color(MUTED),
                 );
             });
         self.help_open = open;
@@ -3138,7 +2051,7 @@ impl ButtonStudio {
         let mut open = true;
         let mut clear = false;
         let mut cancel = false;
-        egui::Window::new("Clear artwork?")
+        centered_window(context, "Clear artwork?")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -3185,9 +2098,9 @@ impl ButtonStudio {
         self.history.record(self.design.clone());
         crate::editor::delete_selection(&mut self.design, &self.selected_ids);
         if self.design.element(id).is_none() {
-            self.selected = self.design.elements.last().map(|element| element.id);
-            self.selected_ids = self.selected.into_iter().collect();
-            self.set_status("Layer deleted", false);
+            // Selecting a neighbor instead would let a second Delete remove it too.
+            self.select_none();
+            self.set_status("Deleted · Undo brings it back", false);
         }
     }
 
@@ -3287,6 +2200,15 @@ impl ButtonStudio {
             .into_iter()
             .filter_map(|id| self.design.element(id).cloned())
             .collect();
+        self.clipboard_text = self
+            .clipboard
+            .iter()
+            .map(Element::name)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if self.clipboard_text.is_empty() {
+            self.clipboard_text = "Button Designer objects".to_owned();
+        }
         self.clipboard_assets.clear();
         for element in &self.clipboard {
             if let ElementKind::Image { asset_id, .. } = &element.kind
@@ -3295,6 +2217,27 @@ impl ButtonStudio {
                 self.clipboard_assets
                     .insert(asset_id.clone(), asset.clone());
             }
+        }
+    }
+
+    /// Copies the selection and announces it on the system clipboard. Without text
+    /// there, the platform would not report the matching paste shortcut at all.
+    fn copy_to_clipboard(&mut self, context: &egui::Context) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.copy_selected();
+        context.copy_text(self.clipboard_text.clone());
+        self.set_status("Copied", false);
+    }
+
+    /// Pastes copied objects, or text from another application as a new text object.
+    fn paste_text(&mut self, context: &egui::Context, text: &str) {
+        let normalized = self.clipboard_text.replace("\r\n", "\n");
+        if !self.clipboard.is_empty() && text == normalized {
+            self.paste_clipboard(context);
+        } else {
+            self.add_text_layer(text, None);
         }
     }
 
@@ -3372,22 +2315,45 @@ impl ButtonStudio {
         }
     }
 
+    /// Records an edit made with a property control. Dragging a slider or typing
+    /// changes the design on every frame; a run of those is one undo step.
+    fn record_edit(&mut self, previous: Design) {
+        if self.edit_burst.is_none() {
+            self.history.record(previous);
+        }
+        self.edit_burst = Some(self.frame_time);
+    }
+
+    fn end_edit_burst(&mut self, context: &egui::Context) {
+        let (time, pressed, held) = context.input(|input| {
+            (
+                input.time,
+                input.pointer.any_pressed(),
+                input.pointer.any_down(),
+            )
+        });
+        self.frame_time = time;
+        if pressed || (!held && self.edit_burst.is_some_and(|last| time - last > 0.8)) {
+            self.edit_burst = None;
+        }
+    }
+
     fn undo(&mut self) {
+        self.edit_burst = None;
         if self.history.undo(&mut self.design) {
             self.selected = self
                 .selected
-                .filter(|id| self.design.element(*id).is_some())
-                .or_else(|| self.design.elements.last().map(|element| element.id));
+                .filter(|id| self.design.element(*id).is_some());
             self.set_status("Undid last change", false);
         }
     }
 
     fn redo(&mut self) {
+        self.edit_burst = None;
         if self.history.redo(&mut self.design) {
             self.selected = self
                 .selected
-                .filter(|id| self.design.element(*id).is_some())
-                .or_else(|| self.design.elements.last().map(|element| element.id));
+                .filter(|id| self.design.element(*id).is_some());
             self.set_status("Redid change", false);
         }
     }
@@ -3400,11 +2366,24 @@ impl ButtonStudio {
 
 impl eframe::App for ButtonStudio {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl ButtonStudio {
+    /// Runs one complete editor frame. Separate from `eframe::App::ui` so tests
+    /// can drive the whole window without a native frame.
+    fn frame_ui(&mut self, ui: &mut Ui) {
         self.open_external_project(ui.ctx());
         self.sync_from_document(ui.ctx());
         self.apply_pending_updates(ui.ctx());
+        self.import_dropped_files(ui.ctx());
         self.sync_selection_ids();
+        self.end_edit_burst(ui.ctx());
         self.handle_shortcuts(ui.ctx());
+        if self.selected.is_some() && self.tool == Tool::Background {
+            self.tool = Tool::Select;
+        }
         if self
             .design
             .assets
@@ -3417,8 +2396,10 @@ impl eframe::App for ButtonStudio {
         {
             self.reload_textures(ui.ctx());
         }
-        self.top_bar(ui);
-        self.tool_panel(ui);
+        self.menu_bar(ui);
+        self.arrange_bar(ui);
+        self.status_bar(ui);
+        self.tool_rail(ui);
         self.right_panel(ui);
         self.canvas(ui);
         self.font_browser(ui.ctx());
@@ -3430,28 +2411,80 @@ impl eframe::App for ButtonStudio {
     }
 }
 
+/// An icon-only button. The tooltip doubles as its accessible name.
 fn icon_button(ui: &mut Ui, icon_name: &str, tooltip: &str, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        Button::new(RichText::new(icon(icon_name)).size(17.0))
-            .frame(false)
-            .min_size(vec2(34.0, 34.0)),
+    icon_button_labeled(ui, icon_name, tooltip, tooltip, enabled)
+}
+
+/// A dialog that opens in the middle of the window and can still be moved.
+fn centered_window<'a>(context: &egui::Context, title: &'a str) -> egui::Window<'a> {
+    egui::Window::new(title)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(context.content_rect().center())
+}
+
+fn icon_button_labeled(
+    ui: &mut Ui,
+    icon_name: &str,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+) -> egui::Response {
+    let button = Button::new(RichText::new(icon(icon_name)).size(17.0))
+        .frame_when_inactive(false)
+        .min_size(vec2(30.0, 30.0));
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.spacing_mut().button_padding = vec2(6.0, 4.0);
+            ui.add(button)
+        })
+        .inner;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip)
+}
+
+fn top_icon_button(ui: &mut Ui, icon_name: &str, label: &str, tooltip: &str) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(icon_text(icon_name, label)).color(Color32::from_gray(232)))
+            .fill(Color32::TRANSPARENT)
+            .frame_when_inactive(false)
+            .min_size(vec2(0.0, 30.0)),
     )
     .on_hover_text(tooltip)
 }
 
-fn top_icon_button(ui: &mut Ui, icon_name: &str, tooltip: &str, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        Button::new(
-            RichText::new(icon(icon_name))
-                .size(17.0)
-                .color(Color32::from_gray(220)),
+/// A menu entry with its shortcut on the right.
+fn menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let button = Button::new(label).shortcut_text(RichText::new(shortcut).color(MUTED));
+    ui.add_enabled(enabled, button).clicked()
+}
+
+/// Writes a shortcut the way the platform does: "⇧⌘G" or "Ctrl+Shift+G".
+fn keys(command: bool, shift: bool, key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            "{}{}{key}",
+            // The interface fonts have no ⇧, so both signs come from the icon font.
+            if shift {
+                icon("arrow-big-up")
+            } else {
+                String::new()
+            },
+            if command {
+                icon("command")
+            } else {
+                String::new()
+            }
         )
-        .frame(false)
-        .min_size(vec2(34.0, 34.0)),
-    )
-    .on_hover_text(tooltip)
+    } else {
+        format!(
+            "{}{}{key}",
+            if command { "Ctrl+" } else { "" },
+            if shift { "Shift+" } else { "" }
+        )
+    }
 }
 
 fn export_kind_label(kind: ExportKind) -> &'static str {
@@ -3554,18 +2587,14 @@ fn section_label(text: &str) -> RichText {
 }
 
 fn font_picker_button(ui: &mut Ui, current: &TextFont, available: &[AvailableFont]) -> bool {
-    ui.label(section_label("FONT"));
     let current_label = available
         .iter()
         .find(|candidate| candidate.spec == *current)
         .map(|candidate| candidate.label.as_str())
         .unwrap_or(current.family.as_str());
-    ui.add_sized(
-        [ui.available_width(), 38.0],
-        Button::new(icon_text("search", current_label)),
-    )
-    .on_hover_text("Browse installed fonts")
-    .clicked()
+    ui.add(Button::new(icon_text("search", &truncate(current_label, 20))).truncate())
+        .on_hover_text(format!("{current_label} · click to browse fonts"))
+        .clicked()
 }
 
 fn matching_fonts<'a>(available: &'a [AvailableFont], search: &str) -> Vec<&'a AvailableFont> {
@@ -3667,99 +2696,24 @@ fn preferred_font_variant<'a>(
         })
 }
 
-fn text_arc_controls(ui: &mut Ui, curvature: &mut f32) -> bool {
+fn text_arc_controls(ui: &mut Ui, curvature: &mut f32) {
     const DEFAULT_CURVATURE: f32 = 0.65;
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        if ui
-            .selectable_label(curvature.abs() <= f32::EPSILON, "Straight")
-            .clicked()
-        {
-            changed |= *curvature != 0.0;
-            *curvature = 0.0;
-        }
-        if ui.selectable_label(*curvature > 0.0, "Top arc").clicked() {
-            let next = if *curvature > 0.0 {
-                *curvature
-            } else {
-                DEFAULT_CURVATURE
-            };
-            changed |= *curvature != next;
-            *curvature = next;
-        }
-        if ui
-            .selectable_label(*curvature < 0.0, "Bottom arc")
-            .clicked()
-        {
-            let next = if *curvature < 0.0 {
-                *curvature
-            } else {
-                -DEFAULT_CURVATURE
-            };
-            changed |= *curvature != next;
-            *curvature = next;
+    property_row(ui, "Curve", |ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().button_padding.x = 7.0;
+        for (label, active, preset) in [
+            ("Straight", curvature.abs() <= f32::EPSILON, 0.0),
+            ("Top arc", *curvature > 0.0, DEFAULT_CURVATURE),
+            ("Bottom", *curvature < 0.0, -DEFAULT_CURVATURE),
+        ] {
+            let button = Button::selectable(active, label).frame_when_inactive(true);
+            if ui.add(button).clicked() && !active {
+                *curvature = preset;
+            }
         }
     });
-    changed |= ui
-        .add(egui::Slider::new(curvature, -1.0..=1.0).text("Curve strength"))
-        .on_hover_text("Adjust the text's arc; zero keeps it straight")
-        .changed();
-    changed
-}
-
-fn resize_handle_at(
-    pointer: egui::Pos2,
-    bounds: egui::Rect,
-    canvas_rect: egui::Rect,
-) -> Option<usize> {
-    selection_handles(bounds, canvas_rect)
-        .into_iter()
-        .position(|handle| handle.distance(pointer) <= 13.0)
-}
-
-fn element_size(kind: &ElementKind) -> f32 {
-    match kind {
-        ElementKind::Text { font_size, .. } => *font_size,
-        ElementKind::Shape { size, .. } => *size,
-        ElementKind::Image { width, .. } => *width,
-        ElementKind::QrCode { size, .. } => *size,
-    }
-}
-
-fn shape_layer_dimensions(
-    shape: ShapeKind,
-    size: f32,
-    width: Option<f32>,
-    height: Option<f32>,
-) -> (f32, f32) {
-    let default_width = size;
-    let default_height = if shape == ShapeKind::Rectangle {
-        size * 2.0 / 3.0
-    } else {
-        default_width
-    };
-    (
-        width.unwrap_or(default_width),
-        height.unwrap_or(default_height),
-    )
-}
-
-fn set_element_size(kind: &mut ElementKind, size: f32) {
-    match kind {
-        ElementKind::Text { font_size, .. } => *font_size = size.clamp(0.025, 0.2),
-        ElementKind::Shape {
-            size: shape_size,
-            width,
-            height,
-            shape,
-        } => {
-            *shape_size = size.clamp(0.06, 0.68);
-            let (next_width, next_height) = shape_layer_dimensions(*shape, *shape_size, None, None);
-            *width = Some(next_width);
-            *height = Some(next_height);
-        }
-        ElementKind::Image { width, .. } => *width = size.clamp(0.08, IMAGE_WIDTH_LIMIT),
-        ElementKind::QrCode { size: qr_size, .. } => *qr_size = size.clamp(0.08, 1.2),
+    if curvature.abs() > f32::EPSILON {
+        slider_row(ui, "Bend", curvature, -1.0..=1.0, 2, "");
     }
 }
 
@@ -3901,71 +2855,6 @@ fn clamp_element_position(position: &mut [f32; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resize_handles_are_hit_near_corners_only() {
-        let bounds = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(110.0, 80.0));
-        let canvas_rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(120.0, 100.0));
-
-        assert_eq!(
-            resize_handle_at(egui::pos2(13.0, 22.0), bounds, canvas_rect),
-            Some(0)
-        );
-        assert_eq!(resize_handle_at(bounds.center(), bounds, canvas_rect), None);
-    }
-
-    #[test]
-    fn resize_handles_remain_reachable_for_oversized_elements() {
-        let canvas_rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(100.0, 100.0));
-        let bounds = egui::Rect::from_min_max(egui::pos2(-50.0, -80.0), egui::pos2(150.0, 180.0));
-
-        assert_eq!(
-            resize_handle_at(egui::pos2(8.0, 8.0), bounds, canvas_rect),
-            Some(0)
-        );
-        assert_eq!(
-            resize_handle_at(egui::pos2(92.0, 92.0), bounds, canvas_rect),
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn drawing_area_resize_clamps_each_element_type() {
-        let mut text = ElementKind::Text {
-            text: "Text".to_owned(),
-            font_size: 0.1,
-            font: Default::default(),
-            curvature: 0.0,
-        };
-        let mut shape = ElementKind::Shape {
-            shape: ShapeKind::Star,
-            size: 0.2,
-            width: None,
-            height: None,
-        };
-        let mut image = ElementKind::Image {
-            asset_id: "asset".to_owned(),
-            width: 0.5,
-            aspect_ratio: 1.0,
-            bleed_to_square: false,
-        };
-        let mut qr_code = ElementKind::QrCode {
-            content: "https://example.com".to_owned(),
-            size: 0.5,
-            background: DesignColor::WHITE,
-            transparent_background: false,
-        };
-
-        set_element_size(&mut text, 10.0);
-        set_element_size(&mut shape, 10.0);
-        set_element_size(&mut image, 10.0);
-        set_element_size(&mut qr_code, 10.0);
-
-        assert_eq!(element_size(&text), 0.2);
-        assert_eq!(element_size(&shape), 0.68);
-        assert_eq!(element_size(&image), IMAGE_WIDTH_LIMIT);
-        assert_eq!(element_size(&qr_code), 1.2);
-    }
 
     #[test]
     fn element_position_is_clamped_to_canvas_radius() {

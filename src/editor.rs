@@ -471,6 +471,92 @@ pub fn resize_snapshot(design: &Design, ids: &[u64]) -> Vec<Element> {
         .collect()
 }
 
+/// Resize one element by dragging a selection handle.
+///
+/// `handle` names the dragged corner or edge as -1, 0, or 1 per axis, and `drag` is
+/// the pointer movement in artwork-radius units. The opposite corner or edge stays
+/// where it is, or the center does when `from_center` is set. Shapes stretch freely
+/// unless `proportional`; every other kind always keeps its proportions.
+pub fn resize_by_handle(
+    original: &Element,
+    handle: [f32; 2],
+    drag: [f32; 2],
+    proportional: bool,
+    from_center: bool,
+) -> Element {
+    let mut next = original.clone();
+    if original.locked {
+        return next;
+    }
+    let bounds = crate::render::normalized_unrotated_bounds(original);
+    let (width, height) = (bounds.width().max(1e-4), bounds.height().max(1e-4));
+    let reach = if from_center { 2.0 } else { 1.0 };
+    let (sin, cos) = original.rotation.to_radians().sin_cos();
+    let local = [
+        (drag[0] * cos + drag[1] * sin) * reach,
+        (drag[1] * cos - drag[0] * sin) * reach,
+    ];
+    let diagonal = [handle[0] * width, handle[1] * height];
+    let along = (local[0] * diagonal[0] + local[1] * diagonal[1])
+        / (diagonal[0].powi(2) + diagonal[1].powi(2)).max(1e-8);
+    let uniform = (1.0 + along).max(0.001);
+
+    let (scale_x, scale_y) = match &mut next.kind {
+        ElementKind::Text { font_size, .. } => {
+            let before = *font_size;
+            *font_size = (before * uniform).clamp(0.025, 0.24);
+            (*font_size / before, *font_size / before)
+        }
+        ElementKind::Image { width, .. } => {
+            let before = *width;
+            *width = (before * uniform).clamp(0.05, IMAGE_WIDTH_LIMIT);
+            (*width / before, *width / before)
+        }
+        ElementKind::QrCode { size, .. } => {
+            let before = *size;
+            *size = (before * uniform).clamp(0.08, 1.2);
+            (*size / before, *size / before)
+        }
+        ElementKind::Shape {
+            size,
+            width: shape_width,
+            height: shape_height,
+            ..
+        } => {
+            let (w, h) = dimensions_ratio(&original.kind);
+            let (next_w, next_h) = if proportional {
+                let scale = uniform
+                    .max(0.02 / w.min(h).max(1e-4))
+                    .min(2.0 / w.max(h).max(1e-4));
+                (w * scale, h * scale)
+            } else {
+                (
+                    (w * (1.0 + handle[0] * local[0] / width)).clamp(0.02, 2.0),
+                    (h * (1.0 + handle[1] * local[1] / height)).clamp(0.02, 2.0),
+                )
+            };
+            *size = next_w.max(next_h).clamp(0.05, 0.8);
+            *shape_width = Some(next_w);
+            *shape_height = Some(next_h);
+            (next_w / w, next_h / h)
+        }
+    };
+
+    // Move the element so that the fixed point keeps its place on the artwork.
+    let pin = if from_center { 0.0 } else { 0.5 };
+    let fixed = [
+        bounds.center().x - original.position[0] - handle[0] * width * pin,
+        bounds.center().y - original.position[1] - handle[1] * height * pin,
+    ];
+    let shift = [fixed[0] * (1.0 - scale_x), fixed[1] * (1.0 - scale_y)];
+    next.position = [
+        original.position[0] + shift[0] * cos - shift[1] * sin,
+        original.position[1] + shift[0] * sin + shift[1] * cos,
+    ];
+    clamp_position(&mut next.position);
+    next
+}
+
 pub fn composition_bounds(elements: &[Element]) -> Option<eframe::egui::Rect> {
     elements
         .iter()
@@ -565,6 +651,74 @@ pub fn resize_from_snapshot(design: &mut Design, snapshot: &[Element], requested
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resizing_clamps_each_element_type() {
+        let mut design = Design::default();
+        design.elements.clear();
+        let text = design.add_text("Text".into());
+        let shape = design.add_shape(crate::model::ShapeKind::Star);
+        let qr = design.add_qr_code("https://example.com".into());
+        let image = design.add_image("asset".into(), 1.0);
+        for (id, expected) in [(shape, 2.0), (qr, 1.2), (image, IMAGE_WIDTH_LIMIT)] {
+            let original = design.element(id).unwrap();
+            let grown = resize_by_handle(original, [1.0, 1.0], [50.0, 50.0], true, false);
+            let (width, _) = element_dimensions_ratio(&grown);
+            assert!((width - expected).abs() < 1e-4, "{width} != {expected}");
+        }
+        let original = design.element(text).unwrap();
+        let grown = resize_by_handle(original, [1.0, 1.0], [50.0, 50.0], false, false);
+        assert!(matches!(grown.kind, ElementKind::Text { font_size, .. } if font_size == 0.24));
+    }
+
+    #[test]
+    fn dragging_a_corner_keeps_the_opposite_corner_in_place() {
+        let mut design = Design::default();
+        design.elements.clear();
+        let shape = design.add_shape(crate::model::ShapeKind::Rectangle);
+        let text = design.add_text("ANCHOR".into());
+        for (id, rotation) in [(shape, 0.0), (shape, 30.0), (text, 0.0), (text, -45.0)] {
+            design.element_mut(id).unwrap().rotation = rotation;
+            let before = design.element(id).unwrap().clone();
+            let after = resize_by_handle(&before, [1.0, 1.0], [0.05, 0.04], false, false);
+            let corner = |element: &Element| {
+                let bounds = crate::render::normalized_unrotated_bounds(element);
+                let (sin, cos) = element.rotation.to_radians().sin_cos();
+                let x = bounds.left() - element.position[0];
+                let y = bounds.top() - element.position[1];
+                [
+                    element.position[0] + x * cos - y * sin,
+                    element.position[1] + x * sin + y * cos,
+                ]
+            };
+            let (a, b) = (corner(&before), corner(&after));
+            assert!((a[0] - b[0]).abs() < 0.004 && (a[1] - b[1]).abs() < 0.004);
+            assert_ne!(before.kind, after.kind);
+        }
+    }
+
+    #[test]
+    fn edge_and_center_resizing_only_change_what_was_asked() {
+        let mut design = Design::default();
+        design.elements.clear();
+        let id = design.add_shape(crate::model::ShapeKind::Rectangle);
+        let before = design.element(id).unwrap().clone();
+        let (w, h) = element_dimensions_ratio(&before);
+
+        let edge = resize_by_handle(&before, [1.0, 0.0], [0.1, 0.3], false, false);
+        let (edge_w, edge_h) = element_dimensions_ratio(&edge);
+        assert!((edge_w - (w + 0.05)).abs() < 1e-5);
+        assert!((edge_h - h).abs() < 1e-5);
+
+        let centered = resize_by_handle(&before, [1.0, 1.0], [0.1, 0.1], true, true);
+        let (center_w, center_h) = element_dimensions_ratio(&centered);
+        assert_eq!(centered.position, before.position);
+        assert!((center_w / center_h - w / h).abs() < 1e-4);
+
+        // Dragging far past the opposite corner stops at the minimum size.
+        let collapsed = resize_by_handle(&before, [1.0, 1.0], [-9.0, -9.0], false, false);
+        assert_eq!(element_dimensions_ratio(&collapsed), (0.02, 0.02));
+    }
+
     #[test]
     fn physical_round_trip_and_proportions() {
         let d = Design::default();

@@ -6,6 +6,7 @@ fn test_app() -> ButtonStudio {
     let document = SharedDocument::new(design.clone());
     let (_, project_paths) = mpsc::channel();
     ButtonStudio {
+        saved_design: design.clone(),
         design,
         document,
         document_revision: 0,
@@ -28,6 +29,16 @@ fn test_app() -> ButtonStudio {
         status: "test".into(),
         status_is_error: false,
         show_guides: true,
+        show_rulers: true,
+        show_preview: true,
+        view: canvas::CanvasView::default(),
+        view_request: None,
+        panning: false,
+        pointer_mm: None,
+        focus_content: false,
+        edit_burst: None,
+        frame_time: 0.0,
+        clipboard_text: String::new(),
         canvas_interaction: None,
         resize_snapshot: Vec::new(),
         move_snapshot: Vec::new(),
@@ -191,8 +202,10 @@ fn editor_panels_and_discoverability_windows_render_at_minimum_size() {
     for tool in Tool::ALL {
         app.tool = tool;
         let _ = context.run_ui(input.clone(), |ui| {
-            app.top_bar(ui);
-            app.tool_panel(ui);
+            app.menu_bar(ui);
+            app.arrange_bar(ui);
+            app.status_bar(ui);
+            app.tool_rail(ui);
             app.right_panel(ui);
             app.canvas(ui);
             app.library_open = true;
@@ -395,29 +408,442 @@ fn export_preflight_cache_selection_and_display_helpers_handle_edges() {
     assert_eq!(truncate("short", 10), "short");
     assert_eq!(truncate("abcdefgh", 5), "abcd…");
     assert_eq!(shape_icon(ShapeKind::Bolt), "zap");
+}
+
+/// The whole editor running offscreen, with real input handling and layout.
+fn editor(size: Vec2) -> egui_kittest::Harness<'static, ButtonStudio> {
+    let mut installed = false;
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(1.0)
+        .with_max_steps(64)
+        .build_ui_state(
+            move |ui, app: &mut ButtonStudio| {
+                if !installed {
+                    crate::theme::install(ui.ctx());
+                    installed = true;
+                    return;
+                }
+                app.frame_ui(ui);
+            },
+            test_app(),
+        );
+    harness.run_steps(4);
+    harness
+}
+
+type Editor = egui_kittest::Harness<'static, ButtonStudio>;
+
+/// Screen position of a point given in millimeters from the button's center,
+/// derived from the pointer readout so that it holds for any layout, zoom, or pan.
+fn on_canvas(harness: &mut Editor, x: f32, y: f32) -> egui::Pos2 {
+    let mut read = |at: egui::Pos2| {
+        harness.hover_at(at);
+        harness.run_steps(2);
+        harness
+            .state()
+            .pointer_mm
+            .expect("the pointer is on the canvas")
+    };
+    let (a, b) = (egui::pos2(500.0, 420.0), egui::pos2(600.0, 520.0));
+    let (from, to) = (read(a), read(b));
+    egui::pos2(
+        a.x + (x - from[0]) / (to[0] - from[0]) * 100.0,
+        a.y + (y - from[1]) / (to[1] - from[1]) * 100.0,
+    )
+}
+
+fn drag(harness: &mut Editor, from: egui::Pos2, to: egui::Pos2) {
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.drag_at(from);
+    harness.run_steps(1);
+    for step in 1..=4 {
+        harness.hover_at(from.lerp(to, step as f32 / 4.0));
+        harness.run_steps(1);
+    }
+    harness.drop_at(to);
+    harness.run_steps(3);
+}
+
+fn click(harness: &mut Editor, at: egui::Pos2) {
+    harness.hover_at(at);
+    harness.run_steps(1);
+    harness.drag_at(at);
+    harness.run_steps(1);
+    harness.drop_at(at);
+    harness.run_steps(3);
+}
+
+fn position_mm(harness: &Editor, id: u64) -> [f32; 2] {
+    let half = harness.state().design.artwork_diameter_mm() / 2.0;
+    harness
+        .state()
+        .design
+        .element(id)
+        .unwrap()
+        .position
+        .map(|value| value * half)
+}
+
+const TITLE: u64 = 2;
+
+#[test]
+fn zoom_works_from_buttons_shortcuts_and_the_wheel() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.get_by_label("Zoom in").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.zoom, 1.25);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Plus);
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.zoom, 1.5);
+    harness.get_by_label("Zoom out").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.zoom, 1.25);
+    // The interface itself must keep its size.
+    assert_eq!(harness.ctx.zoom_factor(), 1.0);
+
+    // Zooming at the pointer keeps the artwork below it in place.
+    let at = on_canvas(&mut harness, 12.0, -9.0);
+    harness.hover_at(at);
+    harness.event(egui::Event::Zoom(2.0));
+    harness.run_steps(4);
+    assert!((harness.state().view.zoom - 2.5).abs() < 0.01);
+    let [x, y] = harness.state().pointer_mm.unwrap();
+    assert!((x - 12.0).abs() < 0.1 && (y + 9.0).abs() < 0.1, "{x} {y}");
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    harness.run_steps(3);
+    assert_eq!(harness.state().view, canvas::CanvasView::default());
+}
+
+#[test]
+fn panning_moves_the_view_and_never_the_objects() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    let before = harness.state().design.clone();
+    harness.key_press(egui::Key::H);
+    harness.run_steps(2);
+    let title = on_canvas(&mut harness, 0.0, 7.0);
+    drag(&mut harness, title, title + vec2(80.0, -40.0));
+    assert_eq!(harness.state().design, before);
+    let pan = harness.state().view.pan;
+    assert!((pan - vec2(80.0, -40.0)).length() < 1.0, "{pan:?}");
+
+    // Holding Space pans with the select tool as well.
+    harness.key_press(egui::Key::V);
+    harness.key_down(egui::Key::Space);
+    harness.run_steps(2);
+    drag(&mut harness, title, title + vec2(-80.0, 40.0));
+    harness.key_up(egui::Key::Space);
+    assert_eq!(harness.state().design, before);
+    assert!(harness.state().view.pan.length() < 1.0);
+
+    // The artwork cannot be lost off screen.
+    harness.state_mut().view.pan = vec2(90_000.0, -90_000.0);
+    harness.run_steps(2);
+    assert!(harness.state().view.pan.length() < 2_000.0);
+}
+
+#[test]
+fn objects_move_resize_and_rotate_by_dragging() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().snapping_enabled = false;
+    let shape = harness.state_mut().design.add_shape(ShapeKind::Rectangle);
+    harness.state_mut().select_only(shape);
+    harness.run_steps(2);
+
+    let start = on_canvas(&mut harness, 0.0, 0.0);
+    let target = on_canvas(&mut harness, 6.0, -10.0);
+    drag(&mut harness, start, target);
+    let [x, y] = position_mm(&harness, shape);
+    assert!((x - 6.0).abs() < 0.2 && (y + 10.0).abs() < 0.2, "{x} {y}");
+
+    // Drag the bottom right corner; the top left one stays.
+    let bounds = |harness: &Editor| {
+        let half = harness.state().design.artwork_diameter_mm() / 2.0;
+        let element = harness.state().design.element(shape).unwrap();
+        crate::render::normalized_element_bounds(element) * half
+    };
+    let before = bounds(&harness);
+    let corner = on_canvas(&mut harness, before.right(), before.bottom()) + vec2(5.0, 5.0);
+    let target = on_canvas(&mut harness, before.right() + 4.0, before.bottom() + 3.0);
+    drag(&mut harness, corner, target + vec2(5.0, 5.0));
+    let after = bounds(&harness);
+    assert!(after.min.distance(before.min) < 0.1, "{before:?} {after:?}");
+    assert!((after.width() - before.width() - 4.0).abs() < 0.2);
+    assert!((after.height() - before.height() - 3.0).abs() < 0.2);
+
+    // The knob above the object turns it; Shift stops at 15 degree steps.
+    let knob = on_canvas(&mut harness, after.center().x, after.top()) - vec2(0.0, 29.0);
+    let beside = on_canvas(&mut harness, after.right() + 6.0, after.center().y);
+    drag(&mut harness, knob, beside);
+    let rotation = harness.state().design.element(shape).unwrap().rotation;
+    assert!((rotation - 90.0).abs() < 1.0, "{rotation}");
+
+    // Each gesture is one undo step.
+    for _ in 0..3 {
+        harness.state_mut().undo();
+    }
+    assert_eq!(position_mm(&harness, shape), [0.0, 0.0]);
+}
+
+#[test]
+fn showing_an_object_in_the_inspector_never_changes_it() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    let app = harness.state_mut();
+    let shape = app.design.add_shape(ShapeKind::Rectangle);
+    let qr = app.design.add_qr_code("https://example.com".into());
+    for id in [TITLE, shape, qr] {
+        let element = app.design.element_mut(id).unwrap();
+        element.position = [0.123_456_7, -0.765_432_1];
+        element.rotation = 37.123_456;
+        element.opacity = 13;
+        element.appearance.outline = Some(DesignColor::INK);
+        element.appearance.outline_width = 0.123_456;
+        element.appearance.corner_radius = 0.456_789;
+        element.appearance.letter_spacing = 77.777;
+    }
+    let before = app.design.clone();
+    for id in [TITLE, shape, qr] {
+        harness.state_mut().select_only(id);
+        harness.run_steps(3);
+        assert_eq!(harness.state().design.element(id), before.element(id));
+    }
+    assert!(!harness.state().history.can_undo());
+}
+
+#[test]
+fn escape_cancels_a_drag_and_locked_objects_stay_put() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    let before = harness.state().design.clone();
+    let from = on_canvas(&mut harness, 0.0, 7.0);
+    harness.hover_at(from);
+    harness.drag_at(from);
+    harness.run_steps(1);
+    harness.hover_at(from + vec2(60.0, 60.0));
+    harness.run_steps(2);
+    assert_ne!(harness.state().design, before);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    harness.hover_at(from + vec2(90.0, 90.0));
+    harness.run_steps(2);
+    harness.drop_at(from + vec2(90.0, 90.0));
+    harness.run_steps(2);
+    assert_eq!(harness.state().design, before);
+
+    harness
+        .state_mut()
+        .design
+        .element_mut(TITLE)
+        .unwrap()
+        .locked = true;
+    harness.state_mut().select_none();
+    let before = harness.state().design.clone();
+    drag(&mut harness, from, from + vec2(60.0, 60.0));
+    assert_eq!(harness.state().design, before);
+}
+
+#[test]
+fn clipboard_events_copy_cut_and_paste_on_the_canvas() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().select_only(TITLE);
+    harness.event(egui::Event::Copy);
+    harness.run_steps(2);
+    let copied = harness.state().clipboard_text.clone();
+    harness.event(egui::Event::Paste(copied.clone()));
+    harness.run_steps(2);
+    assert_eq!(harness.state().design.elements.len(), 3);
+    harness.event(egui::Event::Cut);
+    harness.run_steps(2);
+    assert_eq!(harness.state().design.elements.len(), 2);
+
+    // Text from another application becomes a text object.
+    harness.event(egui::Event::Paste("From elsewhere".into()));
+    harness.run_steps(2);
+    let state = harness.state();
+    let pasted = state.design.element(state.selected.unwrap()).unwrap();
+    assert_eq!(pasted.name(), "From elsewhere");
+}
+
+#[test]
+fn clicking_with_the_text_tool_places_text_ready_to_type_over() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.key_press(egui::Key::T);
+    harness.run_steps(2);
+    let at = on_canvas(&mut harness, 8.0, 18.0);
+    click(&mut harness, at);
+    let id = harness.state().selected.unwrap();
+    assert_ne!(id, TITLE);
+    let [x, y] = position_mm(&harness, id);
+    assert!((x - 8.0).abs() < 0.2 && (y - 18.0).abs() < 0.2, "{x} {y}");
+
+    for letter in ["H", "i", "!"] {
+        harness.event(egui::Event::Text(letter.into()));
+        harness.run_steps(1);
+    }
+    assert_eq!(harness.state().design.element(id).unwrap().name(), "Hi!");
+    // Typing is one undo step, adding the object is another.
+    harness.state_mut().undo();
     assert_eq!(
-        shape_layer_dimensions(ShapeKind::Rectangle, 0.3, None, None),
-        (0.3, 0.2)
+        harness.state().design.element(id).unwrap().name(),
+        "YOUR TEXT"
     );
+    harness.state_mut().undo();
+    assert!(harness.state().design.element(id).is_none());
+}
+
+#[test]
+fn escape_closes_an_open_menu_before_it_deselects() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.get_by_label("Arrange").click();
+    harness.run_steps(3);
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(harness.state().selected, Some(TITLE));
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert_eq!(harness.state().selected, None);
+    // With nothing selected, Delete must not reach for another object.
+    harness.key_press(egui::Key::Delete);
+    harness.run_steps(3);
+    assert_eq!(harness.state().design.elements.len(), 2);
+}
+
+#[test]
+fn layers_reorder_by_dragging_and_the_backdrop_is_reachable() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    let order = |harness: &Editor| {
+        let elements = &harness.state().design.elements;
+        elements
+            .iter()
+            .map(|element| element.id)
+            .collect::<Vec<_>>()
+    };
+    let before = order(&harness);
+    let from = harness.get_by_label("Layer MAKE IT YOURS").rect().center();
+    let to = harness.get_by_label("Layer Star").rect().center();
+    drag(&mut harness, from, to);
     assert_eq!(
-        shape_layer_dimensions(ShapeKind::Circle, 0.3, Some(0.4), Some(0.5)),
-        (0.4, 0.5)
+        order(&harness),
+        before.into_iter().rev().collect::<Vec<_>>()
     );
 
-    let mut kind = ElementKind::Shape {
-        shape: ShapeKind::Rectangle,
-        size: 0.2,
-        width: None,
-        height: None,
-    };
-    set_element_size(&mut kind, 0.5);
-    assert_eq!(element_size(&kind), 0.5);
-    let mut text = ElementKind::Text {
-        text: "A".into(),
-        font_size: 0.1,
-        font: TextFont::default(),
-        curvature: 0.0,
-    };
-    set_element_size(&mut text, 2.0);
-    assert_eq!(element_size(&text), 0.2);
+    harness.get_by_label("Backdrop layer").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().selected, None);
+    harness.get_by_label("Confetti").click();
+    harness.run_steps(3);
+    assert!(harness.state().design.background_style == BackgroundStyle::Confetti);
+}
+
+/// Writes the harness's current frame to `$UI_SCREENSHOT_DIR/<name>.png`.
+fn capture(harness: &mut egui_kittest::Harness<'_, ButtonStudio>, name: &str) {
+    let directory = std::env::var("UI_SCREENSHOT_DIR").expect("set UI_SCREENSHOT_DIR");
+    harness.run_steps(4);
+    let image = harness.render().expect("render the editor offscreen");
+    image
+        .save(PathBuf::from(directory).join(format!("{name}.png")))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "needs a GPU; run with UI_SCREENSHOT_DIR=<dir> to review the interface"]
+fn capture_interface_screenshots() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    capture(&mut harness, "01-text-selected");
+    harness.state_mut().select_none();
+    capture(&mut harness, "02-nothing-selected");
+    harness.state_mut().tool = Tool::Text;
+    capture(&mut harness, "03-text-tool");
+    harness.state_mut().tool = Tool::Shape;
+    capture(&mut harness, "04-shape-tool");
+    harness.state_mut().add_shape_layer(ShapeKind::Rectangle);
+    let id = harness.state().selected.unwrap();
+    let element = harness.state_mut().design.element_mut(id).unwrap();
+    element.rotation = 25.0;
+    element.position = [0.3, 0.45];
+    element.appearance.outline = Some(DesignColor::INK);
+    element.appearance.outline_width = 0.01;
+    capture(&mut harness, "05-rotated-shape");
+    harness.state_mut().view_request = Some(canvas::ViewRequest::Selection);
+    capture(&mut harness, "06-zoom-to-selection");
+    harness.state_mut().view_request = Some(canvas::ViewRequest::Fit);
+    harness.state_mut().select_all();
+    capture(&mut harness, "07-multiple");
+    harness.state_mut().toggle_group(false);
+    harness.get_by_label("Arrange").click();
+    capture(&mut harness, "08-arrange-menu");
+    harness.key_press(egui::Key::Escape);
+    harness.state_mut().help_open = true;
+    capture(&mut harness, "09-help");
+    harness.state_mut().help_open = false;
+    harness.state_mut().open_export_review();
+    capture(&mut harness, "10-export");
+    harness.state_mut().export_review_open = false;
+    harness.state_mut().library_open = true;
+    capture(&mut harness, "11-templates");
+    harness.state_mut().library_open = false;
+    harness
+        .state_mut()
+        .design
+        .add_qr_code("https://example.com".into());
+    let id = harness.state().design.elements.last().unwrap().id;
+    harness.state_mut().select_only(id);
+    harness.state_mut().view_request = Some(canvas::ViewRequest::ZoomTo(0.5));
+    capture(&mut harness, "12-qr-zoomed-out");
+    harness.state_mut().view_request = Some(canvas::ViewRequest::Fit);
+
+    let app = harness.state_mut();
+    app.delete_selected();
+    let title = app.design.element_mut(TITLE).unwrap();
+    title.group_id = None;
+    title.position = [0.0, 0.1];
+    title.appearance.outline = Some(DesignColor::INK);
+    title.appearance.outline_width = 0.008;
+    if let ElementKind::Text { curvature, .. } = &mut title.kind {
+        *curvature = 0.65;
+    }
+    app.select_only(TITLE);
+    let from = on_canvas(&mut harness, 0.0, 6.0);
+    harness.hover_at(from);
+    harness.drag_at(from);
+    harness.run_steps(1);
+    harness.hover_at(from + vec2(40.0, -92.0));
+    capture(&mut harness, "14-dragging");
+    harness.drop_at(from + vec2(40.0, -92.0));
+    harness.run_steps(2);
+    harness.state_mut().view_request = Some(canvas::ViewRequest::ZoomTo(16.0));
+    harness.run_steps(2);
+    let started = std::time::Instant::now();
+    harness.run_steps(10);
+    println!("frame at 1600%: {:?}", started.elapsed() / 10);
+    capture(&mut harness, "15-deep-zoom");
+    harness.state_mut().view_request = Some(canvas::ViewRequest::Fit);
+    harness.state_mut().tool = Tool::QrCode;
+    capture(&mut harness, "16-qr-tool");
+    harness.state_mut().tool = Tool::Series;
+    harness.state_mut().series_data = Some(SeriesData {
+        source_name: "names.csv".into(),
+        columns: vec!["name".into(), "team".into(), "url".into()],
+        rows: vec![HashMap::new(); 3],
+    });
+    capture(&mut harness, "17-series");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with UI_SCREENSHOT_DIR=<dir> to review the interface"]
+fn capture_minimum_size_screenshot() {
+    let mut small = editor(vec2(1120.0, 720.0));
+    small.state_mut().tool = Tool::Text;
+    capture(&mut small, "13-minimum-size");
 }

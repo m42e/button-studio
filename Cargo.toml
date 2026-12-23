@@ -43,4 +43,5 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+egui_kittest = { version = "0.35.0", default-features = false, features = ["wgpu"] }
 lopdf = "0.35.0"
