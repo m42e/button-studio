@@ -53,7 +53,10 @@ fn run_gui(document: SharedDocument, project_path: Option<PathBuf>) -> eframe::R
             let mut app =
                 ButtonStudio::with_document_and_project_paths(context, document, project_receiver);
             #[cfg(target_os = "macos")]
-            macos::install_open_document_handler(_project_sender, context.egui_ctx.clone());
+            {
+                macos::install_open_document_handler(_project_sender, context.egui_ctx.clone());
+                macos::install_quit_handler(app.quit_guard());
+            }
             if let Some(path) = project_path {
                 app.open_project_path(&context.egui_ctx, path);
             }

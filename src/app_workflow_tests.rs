@@ -6,7 +6,13 @@ fn test_app() -> ButtonStudio {
     let document = SharedDocument::new(design.clone());
     let (_, project_paths) = mpsc::channel();
     ButtonStudio {
-        saved_design: design.clone(),
+        saved_design: Some(design.clone()),
+        restored_name: None,
+        backups: None,
+        restore: Default::default(),
+        quit_guard: Arc::new(crate::backup::QuitGuard::new(document.clone())),
+        unsaved_prompt: None,
+        quitting: false,
         design,
         document,
         document_revision: 0,
@@ -424,6 +430,7 @@ fn editor(size: Vec2) -> egui_kittest::Harness<'static, ButtonStudio> {
                     installed = true;
                     return;
                 }
+                app.frame_logic(ui.ctx());
                 app.frame_ui(ui);
             },
             test_app(),
@@ -846,4 +853,208 @@ fn capture_minimum_size_screenshot() {
     let mut small = editor(vec2(1120.0, 720.0));
     small.state_mut().tool = Tool::Text;
     capture(&mut small, "13-minimum-size");
+}
+
+/// Runs a frame in which the window's close button was pressed.
+/// Returns whether the window stays open.
+fn press_window_close(harness: &mut Editor) -> bool {
+    let events = |harness: &mut Editor, add: bool| {
+        let viewport = harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default();
+        viewport.events.clear();
+        if add {
+            viewport.events.push(egui::ViewportEvent::Close);
+        }
+    };
+    events(harness, true);
+    harness.step();
+    let kept_open = sent(harness, &egui::ViewportCommand::CancelClose);
+    events(harness, false);
+    kept_open
+}
+
+fn sent(harness: &Editor, command: &egui::ViewportCommand) -> bool {
+    harness.output().viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(command)
+}
+
+/// Clicks a button and reports whether the window was told to close.
+fn click_closes(harness: &mut Editor, label: &str) -> bool {
+    use egui_kittest::kittest::Queryable as _;
+    harness.get_by_label(label).click();
+    (0..4).any(|_| {
+        harness.step();
+        sent(harness, &egui::ViewportCommand::Close)
+    })
+}
+
+#[test]
+fn closing_asks_only_when_changes_would_be_lost() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    assert!(!press_window_close(&mut harness));
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().add_shape_layer(ShapeKind::Heart);
+    let edited = harness.state().design.clone();
+    assert!(press_window_close(&mut harness));
+    harness.run_steps(2);
+
+    // The question keeps the keyboard away from the artwork, and Escape cancels it.
+    harness.key_press(egui::Key::Delete);
+    harness.run_steps(2);
+    assert_eq!(harness.state().design, edited);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().unsaved_prompt.is_none());
+    assert!(!harness.state().quitting);
+
+    assert!(press_window_close(&mut harness));
+    harness.run_steps(2);
+    assert!(click_closes(&mut harness, "Don't save"));
+    assert!(!press_window_close(&mut harness));
+}
+
+#[test]
+fn saving_from_the_question_writes_the_project_and_closes() {
+    let directory = temp_dir();
+    let path = directory.join("mine.buttonstudio");
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().project_path = Some(directory.join("missing/mine.buttonstudio"));
+    harness.state_mut().add_shape_layer(ShapeKind::Heart);
+    assert!(press_window_close(&mut harness));
+    harness.run_steps(2);
+    // A failed save must not close the window.
+    assert!(!click_closes(&mut harness, "Save and close"));
+    assert!(harness.state().unsaved_prompt.is_some());
+
+    harness.state_mut().project_path = Some(path.clone());
+    // Return saves as well. It arrives as several events, so check the outcome.
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(harness.state().quitting);
+    let saved = Design::from_project_json(&std::fs::read(&path).unwrap(), None).unwrap();
+    assert_eq!(saved, harness.state().design);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn quit_command_is_held_back_for_unsaved_and_unseen_changes() {
+    let mut harness = editor(vec2(1440.0, 900.0));
+    let guard = harness.state().quit_guard();
+    assert!(guard.may_quit());
+
+    // An MCP edit that the window has not shown yet counts as well.
+    harness
+        .state()
+        .document
+        .update(|design| {
+            design.add_text("MCP".into());
+            Ok::<_, String>(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(!guard.may_quit());
+    harness.run_steps(2);
+    assert!(harness.state().unsaved_prompt.is_some());
+    assert!(click_closes(&mut harness, "Don't save"));
+}
+
+#[test]
+fn opening_a_project_over_unsaved_changes_asks_and_keeps_a_backup() {
+    let directory = temp_dir();
+    let path = directory.join("other.buttonstudio");
+    let mut other = Design::default();
+    other.add_text("Other".into());
+    std::fs::write(&path, other.to_project_json().unwrap()).unwrap();
+    let folder = directory.join("backups");
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().start_backups(Some(folder.clone()));
+    harness.state_mut().add_shape_layer(ShapeKind::Heart);
+    let edited = harness.state().design.clone();
+    let context = harness.ctx.clone();
+
+    harness
+        .state_mut()
+        .open_project_path(&context, path.clone());
+    harness.run_steps(2);
+    click_closes(&mut harness, "Cancel");
+    assert_eq!(harness.state().design, edited);
+
+    harness
+        .state_mut()
+        .open_project_path(&context, path.clone());
+    harness.run_steps(2);
+    click_closes(&mut harness, "Don't save");
+    assert_eq!(harness.state().design, other);
+    assert_eq!(harness.state().project_path, Some(path));
+    assert!(!harness.state().is_edited());
+
+    harness.state_mut().close_backups();
+    let backups = crate::backup::list(&folder);
+    assert_eq!(backups.len(), 1);
+    let bytes = std::fs::read(&backups[0].path).unwrap();
+    assert_eq!(Design::from_project_json(&bytes, None).unwrap(), edited);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn work_from_a_crash_is_offered_and_restored_as_an_unsaved_project() {
+    let directory = temp_dir();
+    let mut lost = Design::default();
+    lost.add_text("Lost".into());
+    let (mut crashed, _) = crate::backup::Backups::open(&directory).unwrap();
+    crashed.back_up_now(&lost, "Party");
+    drop(crashed);
+
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().start_backups(Some(directory.clone()));
+    harness.run_steps(3);
+    assert!(harness.state().restore.open);
+    click_closes(&mut harness, "Restore");
+    let app = harness.state();
+    assert_eq!(app.design, lost);
+    assert!(app.is_edited());
+    assert_eq!(app.project_path, None);
+    assert_eq!(app.project_name(), "Party");
+    assert!(!app.restore.open);
+
+    // The system ends the application without asking: offer the work again.
+    harness.state_mut().close_backups();
+    harness.state_mut().start_backups(Some(directory.clone()));
+    assert!(harness.state().restore.open);
+
+    // Closing on purpose does not.
+    harness.state_mut().restore.open = false;
+    harness.state_mut().quitting = true;
+    harness.state_mut().close_backups();
+    harness.state_mut().start_backups(Some(directory.clone()));
+    assert!(!harness.state().restore.open);
+    drop(harness);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "needs a GPU; run with UI_SCREENSHOT_DIR=<dir> to review the interface"]
+fn capture_unsaved_work_screenshots() {
+    let directory = temp_dir();
+    let (mut crashed, _) = crate::backup::Backups::open(&directory).unwrap();
+    for template in templates::builtin_templates() {
+        crashed.start_project();
+        crashed.back_up_now(&template.design, &template.name);
+    }
+    drop(crashed);
+    let mut harness = editor(vec2(1440.0, 900.0));
+    harness.state_mut().start_backups(Some(directory.clone()));
+    capture(&mut harness, "14-restore-after-crash");
+    harness.state_mut().restore.open = false;
+    harness.state_mut().add_shape_layer(ShapeKind::Heart);
+    press_window_close(&mut harness);
+    capture(&mut harness, "15-unsaved-changes");
+    drop(harness);
+    std::fs::remove_dir_all(directory).unwrap();
 }

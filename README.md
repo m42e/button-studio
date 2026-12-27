@@ -29,6 +29,7 @@ quieter desktop layout and a print-oriented export path.
 - PNG, JPEG, and WebP image import
 - SVG and PDF artwork import as a single vector layer, and SVG export with fidelity warnings
 - Self-contained, human-readable `.buttonstudio` project save/load
+- A warning before unsaved changes are lost, and automatic backups to restore
 - Embedded project artwork previews for macOS Finder and Quick Look
 - Transparent PNG export sized at 300 DPI
 - CSV series printing with personalized text and QR variables
@@ -187,6 +188,14 @@ Missing legacy images are reported with their path. New-format projects never
 need the original image files for previewing, reopening, or export. Selected
 system fonts remain linked to their original paths; a missing font is reported
 instead of silently changing the design.
+
+Unsaved changes are backed up about ten seconds after an edit. A new version is
+started every ten minutes, and the newest 30 backups of all projects are kept.
+Restore one with **File > Restore a backup**; after a crash the window opens by
+itself. A restored backup is a new unsaved project, so it never overwrites the
+original file. Backups are ordinary project files in `Button Designer/Backups`
+below `~/Library/Application Support` (macOS, inside the app's container for the
+packaged app), `%APPDATA%` (Windows), or `~/.local/share` (Linux).
 
 PNG exports include the circular artwork and wrap/bleed at 300 DPI, with transparency
 outside the artwork circle. A 59 mm button has a 69.8 mm artwork diameter including

@@ -1,6 +1,6 @@
 use crate::model::Design;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -8,6 +8,8 @@ use std::sync::{
 pub struct SharedDocument {
     design: Arc<Mutex<Design>>,
     revision: Arc<AtomicU64>,
+    /// The editor window showing this document, if there is one.
+    editor: Arc<OnceLock<eframe::egui::Context>>,
 }
 
 impl SharedDocument {
@@ -15,6 +17,18 @@ impl SharedDocument {
         Self {
             design: Arc::new(Mutex::new(design)),
             revision: Arc::new(AtomicU64::new(0)),
+            editor: Arc::default(),
+        }
+    }
+
+    /// Repaint this editor whenever another party changes the document.
+    pub fn attach_editor(&self, context: &eframe::egui::Context) {
+        let _ = self.editor.set(context.clone());
+    }
+
+    pub(crate) fn wake_editor(&self) {
+        if let Some(context) = self.editor.get() {
+            context.request_repaint();
         }
     }
 
@@ -46,6 +60,8 @@ impl SharedDocument {
         if result.is_ok() && draft != *design {
             *design = draft;
             self.mark_changed();
+            drop(design);
+            self.wake_editor();
         }
         Ok(result)
     }

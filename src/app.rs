@@ -1,6 +1,7 @@
 mod canvas;
 mod chrome;
 mod inspector;
+mod unsaved;
 
 use crate::{
     document::SharedDocument,
@@ -31,7 +32,10 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::PathBuf,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
 };
 
 const SNAP_TOLERANCE_POINTS: f32 = 6.0;
@@ -196,7 +200,16 @@ pub struct ButtonStudio {
     edit_burst: Option<f64>,
     frame_time: f64,
     /// The design as last opened or saved, to tell whether it was edited.
-    saved_design: Design,
+    /// Nothing for a restored backup, which is not in a project file yet.
+    saved_design: Option<Design>,
+    /// Name of the project whose backup was restored.
+    restored_name: Option<String>,
+    backups: Option<crate::backup::Backups>,
+    restore: unsaved::RestoreWindow,
+    quit_guard: Arc<crate::backup::QuitGuard>,
+    unsaved_prompt: Option<unsaved::PendingAction>,
+    /// Closing was agreed to, or there was nothing to lose.
+    quitting: bool,
     /// Text put on the system clipboard along with copied objects.
     clipboard_text: String,
     canvas_interaction: Option<CanvasInteraction>,
@@ -214,7 +227,7 @@ pub struct ButtonStudio {
     font_browser_target: Option<u64>,
     focus_font_search: bool,
     pending_font_change: Option<(u64, TextFont)>,
-    pending_project: Option<(Design, PathBuf)>,
+    pending_project: Option<unsaved::ProjectToOpen>,
     project_paths: Receiver<PathBuf>,
     library_open: bool,
     export_review_open: bool,
@@ -254,8 +267,15 @@ impl ButtonStudio {
             .snapshot()
             .unwrap_or_else(|_| (Design::default(), 0));
         let selected = design.elements.last().map(|element| element.id);
-        Self {
-            saved_design: design.clone(),
+        document.attach_editor(&context.egui_ctx);
+        let mut app = Self {
+            saved_design: Some(design.clone()),
+            restored_name: None,
+            backups: None,
+            restore: Default::default(),
+            quit_guard: Arc::new(crate::backup::QuitGuard::new(document.clone())),
+            unsaved_prompt: None,
+            quitting: false,
             design,
             document,
             document_revision,
@@ -319,7 +339,9 @@ impl ButtonStudio {
             library_template_name: "My button template".into(),
             help_open: false,
             confirm_clear: false,
-        }
+        };
+        app.start_backups(crate::backup::default_directory());
+        app
     }
 
     fn sync_from_document(&mut self, context: &egui::Context) {
@@ -540,6 +562,9 @@ impl ButtonStudio {
     }
 
     fn handle_shortcuts(&mut self, context: &egui::Context) {
+        if self.unsaved_prompt.is_some() {
+            return;
+        }
         // Save, open, and the view stay available while typing.
         let global = context.input(|input| {
             let modifiers = input.modifiers;
@@ -699,6 +724,7 @@ impl ButtonStudio {
     fn escape(&mut self) {
         let dialogs = [
             &mut self.confirm_clear,
+            &mut self.restore.open,
             &mut self.help_open,
             &mut self.font_browser_open,
             &mut self.export_review_open,
@@ -757,6 +783,9 @@ impl ButtonStudio {
 
     /// Adds files dropped on the window, or opens a dropped project.
     fn import_dropped_files(&mut self, context: &egui::Context) {
+        if self.unsaved_prompt.is_some() {
+            return;
+        }
         let paths = context.input(|input| {
             input
                 .raw
@@ -841,22 +870,21 @@ impl ButtonStudio {
     }
 
     fn save_project(&mut self) {
-        let path = self.project_path.clone().or_else(|| {
-            rfd::FileDialog::new()
-                .add_filter("Button Designer project", &["buttonstudio"])
-                .set_file_name("my-button.buttonstudio")
-                .save_file()
-        });
-        let Some(path) = path else {
-            return;
-        };
-        self.write_project(path);
+        match self.project_path.clone() {
+            Some(path) => self.write_project(path),
+            None => self.save_project_as(),
+        }
     }
 
     fn save_project_as(&mut self) {
+        let name = if self.project_path.is_some() || self.restored_name.is_some() {
+            self.project_name()
+        } else {
+            "my-button".into()
+        };
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Button Designer project", &["buttonstudio"])
-            .set_file_name("my-button.buttonstudio")
+            .set_file_name(format!("{name}.buttonstudio"))
             .save_file()
         else {
             return;
@@ -889,7 +917,8 @@ impl ButtonStudio {
         match crate::storage::write_file(&path, &json) {
             Ok(()) => {
                 self.project_path = Some(path);
-                self.saved_design = self.design.clone();
+                self.restored_name = None;
+                self.saved_design = Some(self.design.clone());
                 self.set_status("Project saved", false);
             }
             Err(error) => self.set_status(format!("Could not save project: {error}"), true),
@@ -911,16 +940,21 @@ impl ButtonStudio {
             .map_err(|error| error.to_string())
             .and_then(|bytes| Design::from_project_json(&bytes, Some(&path)));
         match result {
-            Ok(design) => {
-                self.pending_project = Some((design, path));
-                context.request_repaint();
-            }
+            Ok(design) => self.request_open(
+                context,
+                unsaved::ProjectToOpen {
+                    design,
+                    source: unsaved::ProjectSource::File(path),
+                },
+            ),
             Err(error) => self.set_status(format!("Could not open project: {error}"), true),
         }
     }
 
     fn open_external_project(&mut self, context: &egui::Context) {
-        if let Some(path) = self.project_paths.try_iter().last() {
+        if self.unsaved_prompt.is_none()
+            && let Some(path) = self.project_paths.try_iter().last()
+        {
             self.open_project_path(context, path);
         }
     }
@@ -935,15 +969,8 @@ impl ButtonStudio {
     }
 
     fn apply_pending_updates(&mut self, context: &egui::Context) {
-        if let Some((design, path)) = self.pending_project.take() {
-            self.design = design;
-            self.saved_design = self.design.clone();
-            self.project_path = Some(path);
-            self.selected = self.design.elements.last().map(|element| element.id);
-            self.view = canvas::CanvasView::default();
-            self.history.clear();
-            self.reload_textures(context);
-            self.set_status("Project opened", false);
+        if let Some(project) = self.pending_project.take() {
+            self.replace_project(context, project);
         }
 
         if let Some((id, font)) = self.pending_font_change.take() {
@@ -2365,6 +2392,14 @@ impl ButtonStudio {
 }
 
 impl eframe::App for ButtonStudio {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_logic(context);
+    }
+
+    fn on_exit(&mut self) {
+        self.close_backups();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.frame_ui(ui);
     }
@@ -2375,7 +2410,6 @@ impl ButtonStudio {
     /// can drive the whole window without a native frame.
     fn frame_ui(&mut self, ui: &mut Ui) {
         self.open_external_project(ui.ctx());
-        self.sync_from_document(ui.ctx());
         self.apply_pending_updates(ui.ctx());
         self.import_dropped_files(ui.ctx());
         self.sync_selection_ids();
@@ -2407,6 +2441,9 @@ impl ButtonStudio {
         self.export_review_window(ui.ctx());
         self.help_window(ui.ctx());
         self.clear_confirmation(ui.ctx());
+        // Before the restore window, so that one press of Return cannot answer both.
+        self.unsaved_changes_prompt(ui.ctx());
+        self.restore_window(ui.ctx());
         self.publish_to_document();
     }
 }

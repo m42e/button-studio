@@ -65,21 +65,16 @@ impl ButtonStudio {
                     });
                 });
 
-                let name = self
-                    .project_path
-                    .as_deref()
-                    .and_then(|path| path.file_stem())
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("Untitled button");
-                let suffix = if self.design == self.saved_design {
-                    ""
-                } else {
+                let name = self.project_name();
+                let suffix = if self.is_edited() {
                     "  •  edited"
+                } else {
+                    ""
                 };
                 ui.painter().text(
                     bar.center(),
                     egui::Align2::CENTER_CENTER,
-                    format!("{}{suffix}", truncate(name, 32)),
+                    format!("{}{suffix}", truncate(&name, 32)),
                     egui::FontId::proportional(13.0),
                     Color32::from_gray(205),
                 );
@@ -100,6 +95,9 @@ impl ButtonStudio {
         }
         if menu_item(ui, "Save as…", &keys(true, true, "S"), true) {
             self.save_project_as();
+        }
+        if menu_item(ui, "Restore a backup…", "", self.backups.is_some()) {
+            self.open_restore_window();
         }
         ui.separator();
         if menu_item(ui, "Export for printing…", &keys(true, false, "E"), true) {
