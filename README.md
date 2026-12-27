@@ -4,6 +4,8 @@ A native, cross-platform button designer built in Rust with `eframe` / `egui`.
 It keeps the direct canvas workflow of the referenced web editor while using a
 quieter desktop layout and a print-oriented export path.
 
+![Button Designer with the “MAKE IT YOURS” text layer selected on a green sunburst button, alongside the text controls, layers, and finished button preview](docs/button-designer.png)
+
 ## Features
 
 - Round button sizes from 25 mm to 75 mm
