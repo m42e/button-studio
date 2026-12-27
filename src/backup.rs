@@ -307,7 +307,7 @@ fn unique_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as u64);
     let previous = LAST
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             Some(now.max(last + 1))
         })
         .unwrap_or(0);
